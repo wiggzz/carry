@@ -89,6 +89,8 @@ class OfficialProtectedRuntimeTests(unittest.TestCase):
         self.assertNotEqual(*sessions)
         leftovers = subprocess.check_output(['docker', 'ps', '-aq', '--filter', 'name=carry-scb-'], text=True)
         self.assertEqual(leftovers.strip(), '')
+        leftover_volumes = subprocess.check_output(['docker', 'volume', 'ls', '-q', '--filter', 'name=carry-scb-'], text=True)
+        self.assertEqual(leftover_volumes.strip(), '')
         networks = subprocess.check_output(['docker', 'network', 'ls', '--format', '{{.Name}}'], text=True).splitlines()
         self.assertFalse(any(name.startswith('carry-agent-') for name in networks))
 
@@ -119,6 +121,64 @@ class OfficialProtectedRuntimeTests(unittest.TestCase):
             self.assertEqual(result.stdout.strip(), 'offline-native-dependency-ready')
             self.assertTrue((workspace/'uv.lock').is_file())
             self.assertTrue(result.setup_stdout or result.setup_stderr)
+
+    def test_actual_offline_evaluator_handles_oversized_uv_cache_without_tmpfs_exhaustion(self):
+        runtime.activate_upstream(self.prepared)
+        from slop_code.execution import runtime as registry
+        _, environment, _ = runtime.official_components(self.prepared, self.contract, 'synthetic_evolution')
+        suffix = os.urandom(6).hex()
+        base_tag = f'scb-oversized-base:{suffix}'
+        oversized_tag = f'scb-oversized-cache:{suffix}'
+        subprocess.run(['docker', 'tag', self.prepared['evaluator_image'], base_tag], check=True, capture_output=True, text=True)
+        try:
+            with tempfile.TemporaryDirectory(dir=self.root) as directory:
+                root = Path(directory)
+                context = root/'context'; context.mkdir()
+                # Non-sparse 530 MiB payload exceeds the 512 MiB /tmp tmpfs cap.
+                (context/'Dockerfile').write_text(
+                    f'FROM {base_tag}\n'
+                    'RUN python -c "f=open(\'/opt/scb-uv-cache/.oversized-cache-fixture\',\'wb\');'
+                    'chunk=b\'x\'*(1024*1024);[f.write(chunk) for _ in range(530)];f.close()" '
+                    '&& chmod a+rw /opt/scb-uv-cache/.oversized-cache-fixture\n'
+                )
+                subprocess.run(['docker', 'build', '--pull=false', '--tag', oversized_tag, str(context)],
+                               check=True, capture_output=True, text=True, timeout=120)
+                oversized_id = subprocess.check_output(
+                    ['docker', 'image', 'inspect', '--format', '{{.Id}}', oversized_tag], text=True).strip()
+                prepared_oversized = {**self.prepared, 'evaluator_image': oversized_id}
+                env_oversized = environment.model_copy(update={
+                    'docker': environment.docker.model_copy(update={'image': oversized_id}),
+                    'setup': environment.setup.model_copy(update={
+                        'eval_commands': ['uv init', 'uv add -r requirements.txt']})})
+                for run_index in (1, 2):
+                    workspace = root/f'workspace-{run_index}'; workspace.mkdir()
+                    (workspace/'requirements.txt').write_text('deepdiff\n')
+                    (workspace/'main.py').write_text(
+                        'import os\n'
+                        'from pathlib import Path\n'
+                        'import deepdiff\n'
+                        'assert os.environ["UV_CACHE_DIR"] == "/opt/scb-uv-cache"\n'
+                        'assert not Path("/tmp/uv-cache").exists()\n'
+                        'marker = Path("/opt/scb-uv-cache/.invocation-marker")\n'
+                        'assert not marker.exists(), "previous invocation leaked into fresh cache volume"\n'
+                        'marker.write_text("isolated")\n'
+                        'print("oversized-cache-isolated-ok")\n'
+                    )
+                    with runtime.protected_runtimes({}, prepared_oversized):
+                        result = registry.EXEC_RUNTIME_REGISTRY['docker'].spawn(env_oversized,
+                            working_dir=workspace, command='uv run main.py', is_evaluation=True,
+                            static_assets={}, mounts={}, env_vars={}).execute(timeout=120)
+                    self.assertEqual(result.exit_code, 0, result.setup_stderr+'\n'+result.stderr)
+                    self.assertEqual(result.stdout.strip(), 'oversized-cache-isolated-ok')
+            leftover_containers = subprocess.check_output(
+                ['docker', 'ps', '-aq', '--filter', 'name=carry-scb-'], text=True)
+            self.assertEqual(leftover_containers.strip(), '')
+            leftover_volumes = subprocess.check_output(
+                ['docker', 'volume', 'ls', '-q', '--filter', 'name=carry-scb-'], text=True)
+            self.assertEqual(leftover_volumes.strip(), '')
+        finally:
+            subprocess.run(['docker', 'rmi', '-f', oversized_tag, base_tag],
+                           check=False, capture_output=True, text=True, timeout=60)
 
     def test_actual_native_trace_helpers_use_owned_input_before_read_or_copy(self):
         runtime.activate_upstream(self.prepared)
