@@ -511,11 +511,12 @@ jobs:
       - name: Official SCB report component contract (model-free, no Docker)
         env:
           SCB_OFFICIAL_REPORT_MODULE: ${{ github.workspace }}/.scb-upstream/src/slop_code/evaluation/report.py
+          SCB_PINNED_RUNTIME_ROOT: ${{ github.workspace }}/.scb-upstream
           SCB_CARRY_BINARY: ${{ github.workspace }}/.scb-carry/carry
         run: >-
           .scb-upstream/.venv/bin/python -B -m unittest -v
           scripts.test_benchmark_comparison scripts.test_slopcodebench
-          scripts.test_slopcodebench_prepare scripts.test_slopcodebench_workflow
+          scripts.test_slopcodebench_prepare scripts.test_slopcodebench_dependencies scripts.test_slopcodebench_workflow
           scripts.test_slopcodebench_cohort scripts.test_slopcodebench_cohort_readiness scripts.test_slopcodebench_cohort_runtime
       - name: Actual official runner, native exec/retry, gold evaluator, containment and paired receipts
         if: ${{ !cancelled() }}

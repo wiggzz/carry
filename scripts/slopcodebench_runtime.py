@@ -52,6 +52,31 @@ def image_pin(value):
     return value.rsplit('@', 1)[-1]
 
 
+def force_remove_volume(name):
+    """Remove one Docker volume and fail unless Docker proves it is absent."""
+    if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', name):
+        raise swebench_smoke.ContainerCleanupError('invalid volume name')
+    last_error = 'volume remained present'
+    for attempt in range(3):
+        removed = subprocess.run(
+            ['docker', 'volume', 'rm', '--force', name], check=False,
+            capture_output=True, text=True, timeout=30,
+        )
+        listed = subprocess.run(
+            ['docker', 'volume', 'ls', '--quiet', '--filter', f'name={name}'],
+            check=False, capture_output=True, text=True, timeout=30,
+        )
+        if listed.returncode == 0 and name not in listed.stdout.splitlines():
+            return
+        last_error = (
+            f'docker volume rm status {removed.returncode}; '
+            f'verification status {listed.returncode}'
+        )
+        if attempt < 2:
+            time.sleep(0.2)
+    raise swebench_smoke.ContainerCleanupError(f'could not prove volume removed: {last_error}')
+
+
 def verify_checkout(root, expected):
     actual = subprocess.check_output(['git', '-C', str(root), 'rev-parse', 'HEAD'], text=True).strip()
     dirty = subprocess.check_output(['git', '-C', str(root), 'status', '--porcelain', '--untracked-files=no'], text=True)
@@ -243,7 +268,7 @@ def protected_runtimes(network, prepared, *, execute=subprocess.run, on_invocati
                 clean = dict(env or {})
                 clean['UV_OFFLINE'] = '1'
                 clean['UV_PYTHON_DOWNLOADS'] = 'never'
-                clean['UV_CACHE_DIR'] = '/tmp/uv-cache'
+                clean['UV_CACHE_DIR'] = '/opt/scb-uv-cache'
                 clean.update(HOME='/tmp/scb-home', XDG_DATA_HOME='/tmp/scb-data',
                              UV_TOOL_DIR='/tmp/scb-tools', UV_TOOL_BIN_DIR='/tmp/scb-bin')
                 limit = prepared.get('evaluation_timeout_seconds', 300)
@@ -256,14 +281,15 @@ def protected_runtimes(network, prepared, *, execute=subprocess.run, on_invocati
                         raise ValueError('credential-bearing environment is forbidden in evaluator runtime')
                 builder._command = command
                 args = builder._build_docker_run_command(clean)
-                # The canonical entry script installs submitted requirements.
-                # Populate its offline cache BEFORE setup, not inside the later
-                # pytest command. Do not disable native evaluator setup.
-                args[-1] = 'cp -R /opt/scb-uv-cache /tmp/uv-cache && ' + args[-1]
                 name = 'carry-scb-' + uuid.uuid4().hex
+                cache_volume = name + '-uv-cache'
+                # Mount a fresh per-invocation volume over /opt/scb-uv-cache so Docker
+                # initializes a disk-backed writable copy from the image without
+                # exhausting the 512m /tmp tmpfs or container RAM.
                 flags = ['--name', name, '--pull=never', '--read-only', '--cap-drop=ALL',
                          '--security-opt=no-new-privileges', '--pids-limit=512', '--memory=4g',
-                         '--cpus=2', '--tmpfs=/tmp:rw,nosuid,nodev,size=512m']
+                         '--cpus=2', '--tmpfs=/tmp:rw,nosuid,nodev,size=512m',
+                         '--mount', f'type=volume,src={cache_volume},dst=/opt/scb-uv-cache']
                 args[2:2] = flags
                 started = time.monotonic()
                 timed_out = False
@@ -277,7 +303,18 @@ def protected_runtimes(network, prepared, *, execute=subprocess.run, on_invocati
                         return value.decode(errors='replace') if isinstance(value, bytes) else value or ''
                     stdout, stderr = text(error.stdout), text(error.stderr)
                 finally:
-                    swebench_smoke.force_remove_container(name, exact_name=True)
+                    cleanup_error = None
+                    try:
+                        swebench_smoke.force_remove_container(name, exact_name=True)
+                    except Exception as error:
+                        cleanup_error = error
+                    try:
+                        force_remove_volume(cache_volume)
+                    except Exception:
+                        if cleanup_error is None:
+                            raise
+                    if cleanup_error is not None:
+                        raise cleanup_error
                 setup_stdout = setup_stderr = ''
                 if evaluation:
                     from slop_code.execution.shared import split_setup_output

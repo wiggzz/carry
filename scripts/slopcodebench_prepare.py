@@ -139,7 +139,7 @@ COPY --from=codex /usr/local/bin/node /usr/local/bin/node
 COPY --from=codex /opt/scb-harness /opt/scb-harness
 ENV PATH=/opt/scb-harness/bin:$PATH UV_PYTHON_DOWNLOADS=never UV_CACHE_DIR=/tmp/uv-cache
 COPY warm-cache.sh /opt/warm-cache.sh
-RUN UV_CACHE_DIR=/opt/scb-uv-cache sh /opt/warm-cache.sh && chmod -R a+rX /opt/scb-uv-cache
+RUN UV_CACHE_DIR=/opt/scb-uv-cache sh /opt/warm-cache.sh && chmod -R a+rwX /opt/scb-uv-cache
 COPY carry /opt/swebench-harness/bin/carry
 RUN chmod 0555 /opt/swebench-harness/bin/carry
 ''')
