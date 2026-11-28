@@ -23,14 +23,16 @@ from collections import Counter
 try:
     from scripts import proxy_benchmark, swebench_smoke
     from scripts import slopcodebench_evaluator as evaluator
+    from scripts import slopcodebench_pi as pi
     from scripts.benchmark_comparison import fingerprint
-    from scripts.slopcodebench import has_executed_tests, session_mode
+    from scripts.slopcodebench import harness_name, has_executed_tests, session_mode
 except ModuleNotFoundError:
     import slopcodebench_evaluator as evaluator
+    import slopcodebench_pi as pi
     import proxy_benchmark
     import swebench_smoke
     from benchmark_comparison import fingerprint
-    from slopcodebench import has_executed_tests, session_mode
+    from slopcodebench import harness_name, has_executed_tests, session_mode
 
 
 def tree_digest(root):
@@ -99,6 +101,18 @@ def readiness_binding(contract, prepared, task):
                if 'scb_correctness_policy' in contract['settings'] else {})}
 
 
+def probe_agent(image, harness, version, *, execute):
+    binary = pi.BINARY if harness == 'pi' else 'codex'
+    output = execute(['docker', 'run', '--rm', '--pull=never', '--network=none', '--read-only',
+                      '--cap-drop=ALL', '--security-opt=no-new-privileges', '--entrypoint=/bin/sh',
+                      image, '-c', f'{binary} --version && sha256sum "$(command -v {binary})"'],
+                     check=True, capture_output=True, text=True, timeout=30).stdout.splitlines()
+    expected = version if harness == 'pi' else 'codex-cli ' + version
+    if len(output) != 2 or output[0] != expected or not re.fullmatch('[0-9a-f]{64}  .+', output[1]):
+        raise ValueError(f'prepared native {harness.capitalize()} binary/version differs from contract')
+    return output[1].split()[0]
+
+
 def preflight(contract, prepared, *, execute=subprocess.run, verify_sources=True, require_readiness=True):
     """Read-only readiness; never prepares an image on a measured run."""
     try:
@@ -109,7 +123,8 @@ def preflight(contract, prepared, *, execute=subprocess.run, verify_sources=True
     if 'study_selection_sha256' in contract:
         selection = json.loads(Path(prepared['selection']).read_text())
         if (fingerprint(selection) != contract['study_selection_sha256']
-                or session_mode(selection) != session_mode(contract['settings'])):
+                or session_mode(selection) != session_mode(contract['settings'])
+                or harness_name(selection) != harness_name(contract['settings'])):
             raise ValueError('frozen study selection changed since preparation')
     evaluator.validate_binding(contract, prepared)
     if contract.get('dependency_preparation') != prepared.get('dependency_preparation'):
@@ -117,6 +132,9 @@ def preflight(contract, prepared, *, execute=subprocess.run, verify_sources=True
     settings = contract['settings']
     if settings['concurrency'] != 1 or not 0 <= settings['retries'] <= 3:
         raise ValueError('protected SCB is serial with at most three native retries')
+    harness = harness_name(settings)
+    if harness == 'pi' and (settings['retries'] or settings['pi_version'] != pi.PI_VERSION):
+        raise ValueError('Pi requires the pinned version and zero retries')
     if settings['native_config']:
         raise ValueError('initial SCB native_config must be empty (no ignored native settings)')
     if settings['auth_mode'] != 'api-key':
@@ -137,14 +155,9 @@ def preflight(contract, prepared, *, execute=subprocess.run, verify_sources=True
             raise ValueError(f'missing prepared {key}')
     if hashlib.sha256(Path(prepared['prompt']).read_bytes()).hexdigest() != settings['prompt_sha256']:
         raise ValueError('prompt differs from paired contract')
-    version = execute(['docker', 'run', '--rm', '--pull=never', '--network=none', '--read-only',
-                       '--cap-drop=ALL', '--security-opt=no-new-privileges', '--entrypoint=/bin/sh',
-                       prepared['agent_image'], '-c',
-                       'codex --version && sha256sum "$(command -v codex)"'],
-                      check=True, capture_output=True, text=True, timeout=30).stdout.splitlines()
-    if (len(version) != 2 or version[0] != 'codex-cli ' + settings['codex_version']
-            or version[1].split()[0] != settings['codex_sha256']):
-        raise ValueError('prepared native Codex binary/version differs from contract')
+    native = probe_agent(prepared['agent_image'], harness, settings[f'{harness}_version'], execute=execute)
+    if native != settings[f'{harness}_sha256']:
+        raise ValueError(f'prepared native {harness.capitalize()} binary/version differs from contract')
     for task in contract['selection']:
         record = prepared['tasks'][task['id']]
         definition = Path(prepared['problems_root']) / task['id']
@@ -215,11 +228,11 @@ def owned_codex_trace_method(method):
 
 
 @contextmanager
-def protected_runtimes(network, prepared, *, execute=subprocess.run):
+def protected_runtimes(network, prepared, *, settings=None, execute=subprocess.run):
     """Use SCB's runtime registries and volume builder, not its unrestricted launcher.
 
     The official streaming runtime, workspace, HOME and .codex mount persist
-    through checkpoints/retry within one slot. Native exec is fresh per spec.
+    through checkpoints/retry within one slot. Each selected harness controls resume.
     The evaluator has no network or credentials and uses the official command.
     """
     from slop_code.execution import runtime as registry
@@ -234,7 +247,10 @@ def protected_runtimes(network, prepared, *, execute=subprocess.run):
     old_traces = CodexAgent._save_codex_traces
     registry._ensure_runtimes_registered()
     old_stream, old_exec = registry.STREAMING_RUNTIME_REGISTRY.copy(), registry.EXEC_RUNTIME_REGISTRY.copy()
+    harness = harness_name(settings or {})
     with tempfile.TemporaryDirectory(prefix='scb-native-home-') as home, ExitStack() as snapshots:
+        if harness == 'pi':
+            pi.configure(Path(home), network['api_base'], settings['model'])
         class ProtectedExec:
             @classmethod
             def spawn(cls, environment, **kwargs):
@@ -355,6 +371,8 @@ def protected_runtimes(network, prepared, *, execute=subprocess.run):
             return result.model_copy(update={'path': cwd})
 
         class AgentRuntime(DockerStreamingRuntime):
+            pi_started = False
+
             def __init__(self, *args, **kwargs):
                 super().__init__(*args, **kwargs)
                 self.protected_name = 'carry-scb-' + uuid.uuid4().hex
@@ -392,12 +410,18 @@ def protected_runtimes(network, prepared, *, execute=subprocess.run):
             def stream(self, command, env, timeout):
                 self.validate(env)
                 if env.get('OPENAI_API_KEY') != network['client_token']:
-                    raise ValueError('native Codex must use its scoped client token')
+                    raise ValueError('native agent must use its scoped client token')
                 tokens = shlex.split(command)
-                if tokens[:2] != ['codex', 'exec']:
-                    raise ValueError('only the official native Codex exec contract is allowed')
-                resume = (len(tokens) >= 5 and tokens[2] == 'resume'
-                          and (tokens[3] == '--last' or is_thread_id(tokens[3])))
+                if harness == 'pi':
+                    if tokens[:1] != [pi.BINARY]:
+                        raise ValueError('only the pinned native Pi command is allowed')
+                    resume = self.pi_started
+                    self.pi_started = True
+                else:
+                    if tokens[:2] != ['codex', 'exec']:
+                        raise ValueError('only the official native Codex exec contract is allowed')
+                    resume = (len(tokens) >= 5 and tokens[2] == 'resume'
+                              and (tokens[3] == '--last' or is_thread_id(tokens[3])))
                 if not resume:
                     new_conversation(network, execute=execute)
                 for event in super().stream(command, env, timeout):
@@ -423,7 +447,7 @@ def protected_runtimes(network, prepared, *, execute=subprocess.run):
         CodexAgent._read_latest_trace_usage = owned_codex_trace_method(old_usage)
         CodexAgent._save_codex_traces = owned_codex_trace_method(old_traces)
         try:
-            yield
+            yield Path(home)
         finally:
             cleanup_errors = []
             for agent_runtime in agents:
@@ -532,7 +556,7 @@ def started_thread(stdout):
 
 
 def run_slot(contract, slot, prepared, output):
-    """Run the official AgentRunner/CodexAgent, retaining every failed checkpoint."""
+    """Use the official AgentRunner, retaining every failed checkpoint."""
     from slop_code.agent_runner.agents.codex.agent import CodexAgent, CodexModelProvider
     from slop_code.agent_runner.credentials import ProviderCredential, CredentialType
     from slop_code.agent_runner.models import AgentCostLimits, AgentRunSpec
@@ -541,12 +565,13 @@ def run_slot(contract, slot, prepared, output):
     from slop_code.evaluation import PassPolicy
     settings = contract['settings']
     mode = session_mode(settings)
+    harness = harness_name(settings)
     problem, environment, policy = official_components(prepared, contract, slot['task_id'])
     correctness = PassPolicy(contract['settings'].get('scb_correctness_policy', policy.value))
     output.mkdir(parents=True, exist_ok=False)
     values = {**contract.get('proxy', {}), 'CARRY_PROXY_MODE': slot['proxy_mode'],
               'BENCHMARK_TRUSTED_DIRECT': '1' if slot['proxy_mode'] == 'disabled' else '0',
-              'BENCHMARK_HARNESS': 'codex'}
+              'BENCHMARK_HARNESS': harness}
     times, rows, owners, observed = {}, [], {}, {}
     started = time.monotonic()
     state = output / 'trusted-network'
@@ -555,15 +580,19 @@ def run_slot(contract, slot, prepared, output):
     original_eval = official.evaluate_agent_snapshot
     active = None
 
+    def mark_checkpoint():
+        nonlocal active
+        first = not times
+        active = slot['checkpoints'][len(times)]
+        mark = time.monotonic()
+        times[active] = {'started': mark, 'setup_seconds': mark-started if first else 0.0}
+        return times[active]
+
     class CheckpointAgent(CodexAgent):
         thread_id = None
 
         def run_checkpoint(self, task):
-            nonlocal active
-            first = not times
-            active = slot['checkpoints'][len(times)]
-            mark = time.monotonic()
-            times[active] = {'started': mark, 'setup_seconds': mark-started if first else 0.0}
+            mark_checkpoint()
             return super().run_checkpoint(task)
 
         def _run_invocation(self, task, *, resume=False):
@@ -612,20 +641,24 @@ def run_slot(contract, slot, prepared, output):
                     item['native_compactions'] = summary.get('native_compactions')
                     events = [json.loads(line) for line in (state/'benchmark-events.jsonl').read_text().splitlines()]
                     reconcile_events(times, owners, observed, events, checkpoint.name)
-            credential = ProviderCredential(provider='carry_benchmark', credential_type=CredentialType.ENV_VAR,
-                                            value=network['client_token'], source='scoped', destination_key='OPENAI_API_KEY')
-            agent = CheckpointAgent(problem_name=problem.name, verbose=False, image=prepared['agent_image'],
-                cost_limits=AgentCostLimits(cost_limit=0, net_cost_limit=0, max_retries=settings['retries']),
-                pricing=None, credential=credential, binary='codex',
-                model=settings['model'], timeout=settings['timeout_seconds'], thinking=settings['reasoning'],
-                max_thinking_tokens=None, extra_args=['--config', shlex.quote('web_search="disabled"')], env={},
-                model_provider=CodexModelProvider(provider_id='carry_benchmark', base_url=network['api_base'], env_key='OPENAI_API_KEY'))
             spec = AgentRunSpec(seed=0, template=Path(prepared['prompt']).read_text(), problem=problem,
                 environment=environment, image=prepared['agent_image'], pass_policy=policy,
-                skip_evaluation=False, concurrent_evaluation=False, agent_type='codex',
-                agent_version=settings['codex_version'], model_name=settings['model'])
+                skip_evaluation=False, concurrent_evaluation=False, agent_type=harness,
+                agent_version=settings[f'{harness}_version'], model_name=settings['model'])
             official.evaluate_agent_snapshot = evaluate
-            with protected_runtimes(network, prepared):
+            with protected_runtimes(network, prepared, settings=settings) as home:
+                if harness == 'pi':
+                    agent = pi.make_agent(settings=settings, network=network, image=prepared['agent_image'],
+                        problem_name=problem.name, session_path=home/pi.SESSION_FILE, mark_checkpoint=mark_checkpoint)
+                else:
+                    credential = ProviderCredential(provider='carry_benchmark', credential_type=CredentialType.ENV_VAR,
+                        value=network['client_token'], source='scoped', destination_key='OPENAI_API_KEY')
+                    agent = CheckpointAgent(problem_name=problem.name, verbose=False, image=prepared['agent_image'],
+                        cost_limits=AgentCostLimits(cost_limit=0, net_cost_limit=0, max_retries=settings['retries']),
+                        pricing=None, credential=credential, binary='codex',
+                        model=settings['model'], timeout=settings['timeout_seconds'], thinking=settings['reasoning'],
+                        max_thinking_tokens=None, extra_args=['--config', shlex.quote('web_search="disabled"')], env={},
+                        model_provider=CodexModelProvider(provider_id='carry_benchmark', base_url=network['api_base'], env_key='OPENAI_API_KEY'))
                 official_output = output/'official'
                 official_output.mkdir()
                 official.AgentRunner(spec, agent, official_output, queue.Queue()).run()
@@ -660,7 +693,9 @@ def run_slot(contract, slot, prepared, output):
                'selected_rewrites': None, 'committed_rewrites': None,
                'dispatched_rewrites': 0 if slot['proxy_mode'] == 'disabled' else item.get('dispatched_rewrites'),
                'native_compactions': item.get('native_compactions')}
-        if mode == 'continuous':
+        if harness == 'pi':
+            row['pi_session_id'] = item.get('pi_session_id')
+        elif mode == 'continuous':
             row['codex_thread_id'] = item.get('codex_thread_id')
         directory = output/'official'/checkpoint
         try:
@@ -676,7 +711,9 @@ def run_slot(contract, slot, prepared, output):
         quality = directory/'quality_analysis/overall_quality.json'
         if quality.is_file():
             row['quality'] = json.loads(quality.read_text())
-        if error:
+        if item.get('pi_session_error'):
+            row['error'] = 'could not verify Pi session continuity'
+        if row['error']:
             row.update(status='infrastructure-error', official_resolved=row['resolved'], resolved=None)
         rows.append(row)
     (output/'records.jsonl').write_text(''.join(json.dumps(r, sort_keys=True)+'\n' for r in rows))

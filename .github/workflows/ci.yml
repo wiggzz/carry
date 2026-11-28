@@ -640,6 +640,12 @@ jobs:
           CARRY_HOSTED_TOOL_FIXTURE_OUTPUT="$RUNNER_TEMP/proxy-codex-hosted-tool-fixture" \
             python3 -B -m unittest -v scripts.test_codex_hosted_tools
 
+      - name: Pinned Pi SCB checkpoint resume over HTTP Responses
+        run: |
+          test -x "$RUNNER_TEMP/proxy-clients/node_modules/.bin/pi"
+          SCB_PI_BINARY="$RUNNER_TEMP/proxy-clients/node_modules/.bin/pi" \
+            python3 -B -m unittest -v scripts.test_slopcodebench_pi
+
       - name: Preserve credential-free Codex hosted-tool fixture evidence
         if: always()
         uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08

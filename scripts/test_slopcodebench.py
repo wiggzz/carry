@@ -16,6 +16,30 @@ COMMAND = ROOT / 'scripts/slopcodebench.py'
 
 
 class SlopCodeBenchCommandTest(unittest.TestCase):
+    def test_responses_pilot_has_one_pi_session_and_no_codex_identity(self):
+        config = contract('slopcodebench')
+        folder = ROOT/'benchmarks/slopcodebench'
+        selection = json.loads((folder/'sol-circuit-eval-responses.json').read_text())
+        codex = json.loads((folder/'sol-circuit-eval-continuous.json').read_text())
+        for field in codex.keys() - {'phase', 'selection_rationale'}:
+            self.assertEqual(selection[field], codex[field])
+        config.update(runner_commit=selection['runner_commit'], dataset_commit=selection['problems_commit'],
+                      repetitions=3, selection=[{'id': selection['problem'], 'checkpoints': selection['checkpoints']}])
+        settings = config['settings']
+        settings.pop('codex_version')
+        settings.pop('codex_sha256')
+        settings.update(harness=selection['harness'], pi_version='0.84.2', pi_sha256='1'*64,
+                        session_mode=selection['session_mode'])
+        variant = plan(config)
+        self.assertEqual(variant['expected_records'], 48)
+        self.assertEqual(len({slot['namespace'] for slot in variant['slots']}), 6)
+        lifecycle = variant['lifecycle']
+        self.assertEqual(lifecycle['checkpoint_conversation'], 'resume-session-file')
+        self.assertEqual(lifecycle['protocol'], 'openai-responses')
+        settings['session_mode'] = 'official'
+        with self.assertRaisesRegex(ValueError, 'continuous'):
+            plan(config)
+
     def test_plan_reports_continuous_variant_and_rejects_unknown_mode(self):
         config = contract('slopcodebench')
         config.update(runner_commit='af5a9cbc311605b5cceb80200ca9832bdff2d7b1',

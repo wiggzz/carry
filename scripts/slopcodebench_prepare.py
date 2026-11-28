@@ -18,7 +18,8 @@ import sys
 import uuid
 
 from scripts import slopcodebench_runtime as runtime
-from scripts.slopcodebench import plan, session_mode
+from scripts.slopcodebench import harness_name, plan, session_mode
+from scripts.slopcodebench_pi import PI_VERSION
 from scripts.benchmark_comparison import fingerprint, validate_selection
 
 SOURCE = Path(__file__).resolve().parents[1]
@@ -70,6 +71,9 @@ def prepare(root, upstream, problems, carry, *, selection_path=None, repetitions
     root, upstream, problems, carry = (Path(p).resolve() for p in (root, upstream, problems, carry))
     selection = json.loads(Path(selection_path or SELECTION).read_text())
     mode = session_mode(selection)
+    harness = harness_name(selection)
+    package, version = (('@earendil-works/pi-coding-agent', PI_VERSION) if harness == 'pi'
+                        else ('@openai/codex', CODEX_VERSION))
     tasks = selection.get('problems') if 'problems' in selection else [
         {'id': selection['problem'], 'checkpoints': selection['checkpoints'],
          'problem_tree_sha': selection['problem_tree_sha']}]
@@ -131,13 +135,13 @@ def prepare(root, upstream, problems, carry, *, selection_path=None, repetitions
         '\n'.join([*map(shlex.join, warm), *project_warmups])+'\n')
     # Reuse the fixture's proven immutable bases/cache layout, not its fake Codex,
     # provider, TLS, task, or expensive synthetic role overrides.
-    (context/'Dockerfile').write_text(f'''FROM {NODE_BASE} AS codex
-RUN npm install --global --prefix /opt/scb-harness @openai/codex@{CODEX_VERSION}
+    (context/'Dockerfile').write_text(f'''FROM {NODE_BASE} AS agent
+RUN npm install --global --prefix /opt/scb-harness {package}@{version}
 FROM {PYTHON_BASE}
 RUN apt-get update && apt-get install -y --no-install-recommends git ripgrep ca-certificates && rm -rf /var/lib/apt/lists/*
 RUN pip install --no-cache-dir uv==0.9.7
-COPY --from=codex /usr/local/bin/node /usr/local/bin/node
-COPY --from=codex /opt/scb-harness /opt/scb-harness
+COPY --from=agent /usr/local/bin/node /usr/local/bin/node
+COPY --from=agent /opt/scb-harness /opt/scb-harness
 ENV PATH=/opt/scb-harness/bin:$PATH UV_PYTHON_DOWNLOADS=never UV_CACHE_DIR=/tmp/uv-cache
 COPY warm-cache.sh /opt/warm-cache.sh
 RUN UV_CACHE_DIR=/opt/scb-uv-cache sh /opt/warm-cache.sh && chmod -R a+rwX /opt/scb-uv-cache
@@ -151,12 +155,7 @@ RUN chmod 0555 /opt/swebench-harness/bin/carry
     command(['docker', 'pull', NODE_BASE])
     gateway = command(['docker', 'image', 'inspect', '--format', '{{.Id}}', NODE_BASE], capture_output=True).stdout.strip()
     runtime.image_pin(gateway)
-    native = command(['docker', 'run', '--rm', '--pull=never', '--network=none', '--read-only',
-                      '--cap-drop=ALL', '--security-opt=no-new-privileges', '--entrypoint=/bin/sh', image,
-                      '-c', 'codex --version && sha256sum "$(command -v codex)"'],
-                     capture_output=True, timeout=30).stdout.splitlines()
-    if len(native) != 2 or native[0] != 'codex-cli '+CODEX_VERSION:
-        raise ValueError('prepared image does not contain the selected real native Codex')
+    native = runtime.probe_agent(image, harness, version, execute=execute)
     prompt = root/'prompt.jinja'; shutil.copyfile(definition['prompt'], prompt)
     environment = root/'environment.yaml'
     environment_spec = definition['environment']
@@ -169,7 +168,8 @@ RUN chmod 0555 /opt/swebench-harness/bin/carry
                 'dependency_preparation': dependency_preparation,
                 'evaluator_identity': evaluator_identity,
                 'selection': [{'id': task['id'], 'checkpoints': task['checkpoints']} for task in tasks],
-                'settings': {'codex_version': CODEX_VERSION, 'codex_sha256': native[1].split()[0],
+                'settings': {**({'harness': harness} if harness != 'codex' else {}),
+                    f'{harness}_version': version, f'{harness}_sha256': native,
                     'prompt_sha256': hashlib.sha256(prompt.read_bytes()).hexdigest(),
                     'environment_digest': image, 'harness_digest': image, 'gateway_digest': gateway, 'carry_digest': image,
                     'model': selection['primary_model'], 'reasoning': selection['primary_reasoning'],

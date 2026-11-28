@@ -1,4 +1,4 @@
-name: Official SCB paired Codex (manual)
+name: Paired SCB with official grading (manual)
 
 on:
   workflow_dispatch:

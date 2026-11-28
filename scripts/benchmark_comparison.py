@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Frozen Codex direct/Carry paired plans and native-receipt reports; no dispatch."""
+"""Frozen direct/Carry paired plans and native-receipt reports; no dispatch."""
 import argparse
 import hashlib
 import json
@@ -51,14 +51,17 @@ def validate_contract(value):
             raise ValueError(f'{key} must be an immutable full commit')
     validate_selection(value['selection'], value['repetitions'], value['benchmark'])
     settings = value['settings']
-    for key in ('codex_sha256', 'prompt_sha256'):
-        if not re.fullmatch('[0-9a-f]{64}', settings[key]):
+    harness = settings.get('harness', 'codex')
+    if harness != 'codex' and (harness != 'pi' or value['benchmark'] != 'slopcodebench'):
+        raise ValueError('unsupported benchmark harness')
+    for key in (f'{harness}_sha256', 'prompt_sha256'):
+        if not re.fullmatch('[0-9a-f]{64}', settings.get(key, '')):
             raise ValueError(f'{key} must be SHA256')
     for key in ('environment_digest', 'harness_digest', 'gateway_digest', 'carry_digest'):
         if not re.fullmatch('sha256:[0-9a-f]{64}', settings[key]):
             raise ValueError(f'{key} must be an immutable OCI digest')
-    for key in ('codex_version', 'model', 'reasoning'):
-        if not isinstance(settings[key], str) or not settings[key].strip():
+    for key in (f'{harness}_version', 'model', 'reasoning'):
+        if not isinstance(settings.get(key), str) or not settings[key].strip():
             raise ValueError(f'{key} must be explicit')
     if settings['auth_mode'] != 'api-key':
         raise ValueError('this protected comparison contract supports API-key auth only')
@@ -70,7 +73,7 @@ def validate_contract(value):
     proxy = value.get('proxy', {})
     if set(proxy) - set(validate_config({})) or 'CARRY_PROXY_MODE' in proxy:
         raise ValueError('proxy settings cannot change paired treatment ownership')
-    validate_config({**proxy, 'CARRY_PROXY_MODE': 'compact', 'BENCHMARK_HARNESS': 'codex'})
+    validate_config({**proxy, 'CARRY_PROXY_MODE': 'compact', 'BENCHMARK_HARNESS': harness})
     return value
 
 

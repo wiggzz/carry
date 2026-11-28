@@ -37,9 +37,19 @@ def session_mode(settings):
     return mode
 
 
+def harness_name(settings):
+    name = settings.get('harness', 'codex')
+    if name not in ('codex', 'pi'):
+        raise ValueError('SCB harness must be codex or pi')
+    if name == 'pi' and session_mode(settings) != 'continuous':
+        raise ValueError('Pi is supported only for continuous-session SCB')
+    return name
+
+
 def plan(contract, *, include_off=False):
     lock = json.loads(LOCK.read_text())
     mode = session_mode(contract['settings'])
+    harness = harness_name(contract['settings'])
     if contract['settings'].get('budget_policy', 'shared-escrow') not in {'shared-escrow', 'between-slot-soft'}:
         raise ValueError('unsupported SCB budget policy')
     if (contract['benchmark'] != 'slopcodebench'
@@ -55,7 +65,11 @@ def plan(contract, *, include_off=False):
             'core-cases', 'any-core-cases', 'all-core-cases'}:
         raise ValueError('SCB requires a pinned official correctness policy')
     lifecycle = {**LIFECYCLE, 'session_mode': mode}
-    if mode == 'continuous':
+    if harness == 'pi':
+        lifecycle.update(harness='pi', protocol='openai-responses',
+                         checkpoint_conversation='resume-session-file',
+                         retry_conversation='resume-session-file')
+    elif mode == 'continuous':
         lifecycle.update(checkpoint_conversation='resume-thread', retry_conversation='resume-thread')
     return {**build_plan(contract, include_off=include_off), 'upstream': lock,
             'lifecycle': lifecycle,

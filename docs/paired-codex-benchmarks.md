@@ -260,10 +260,11 @@ runtime and checkpoint scorer, with a narrow protected runtime factory instead
 of a copied problem loop or new scorer. Upstream preserves workspace and HOME
 within one problem, but starts a **fresh native `codex exec` per checkpoint**.
 In the default `official` mode, only retry uses `exec resume --last`.
-A selection can set `"session_mode": "continuous"` to opt both arms into a
-**continuous-session SCB variant**: checkpoints after the first resume its
-exact Codex thread UUID. Carry's conversation owner rotates only on a fresh
-exec. Every arm and repetition starts with a fresh workspace, home, and
+A selection can set `"session_mode": "continuous"` to retain one conversation
+per arm. The Codex variant resumes an exact thread UUID. With `"harness": "pi"`,
+both arms use Pi 0.84.2's ordinary OpenAI Responses adapter and reopen an exact
+native session file. No Codex login or CLI participates in the Pi variant.
+Both variants start each arm and repetition with a fresh workspace, home, and
 gateway. Checkpoint prompts, order, evaluator, and deadlines stay unchanged;
 gateway receipts are still attributed to individual checkpoints. Gold/evaluation
 containers have no network or provider credentials; solving containers see only
@@ -281,18 +282,20 @@ actual registration rejection rather than assuming one. Registration does not
 authorize paid execution or merging.
 
 - Default `execute_paid: false` builds this source's portable Carry, installs the
-  pinned runner via `uv sync --frozen --no-dev`, builds real native Codex **0.147.0**
-  and evaluator images, and invokes the existing `--prepare-readiness` CLI. It does
+  pinned runner via `uv sync --frozen --no-dev`, builds the selected native
+  client (Codex **0.147.0** by default) and evaluator images, and invokes
+  the existing `--prepare-readiness` CLI. It does
   not receive a provider key. All selected gold checkpoints must actually
   execute tests and pass all tested cases; collection/skips alone cannot qualify.
 - The committed [selection](../benchmarks/slopcodebench/luna-cfgpipe.json) is the
   original pre-outcome study selection, copied unchanged: full `cfgpipe`, six
   checkpoints, twelve checkpoint/arm outcomes, Luna/medium primary and Luna/low
   reviewer. Both arms consume one generated contract and the same inspected image
-  config IDs. The [continuous pilot selection](../benchmarks/slopcodebench/sol-circuit-eval-continuous.json)
-  instead freezes all eight `circuit_eval` checkpoints with Sol/medium primary
-  in both arms and Luna/low reviewer on Carry. Use `repetitions: '3'` for three
-  pairs (48 checkpoint outcomes). Neither selection uses a fixture Codex or provider.
+  config IDs. The [Responses pilot selection](../benchmarks/slopcodebench/sol-circuit-eval-responses.json)
+  freezes all eight `circuit_eval` checkpoints with Sol/medium primary in both
+  Pi arms and Luna/low reviewer on Carry. Use `repetitions: '3'` for three
+  pairs (48 checkpoint outcomes). This is a matched Pi comparison with official
+  grading, not the stock SCB Codex trajectory or a repeat of the Codex pilot.
 - The helper loads **the pinned CLI `RunConfig` defaults**, official prompt and
   environment, official Codex checkpoint timeout (7200 seconds), and official
   pytest dependency list plus task additions. At this pin the default progression
