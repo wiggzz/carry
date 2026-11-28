@@ -6,15 +6,20 @@ import copy
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
 from unittest.mock import Mock, patch
 
+from scripts import slopcodebench as scb
 from scripts import slopcodebench_fixture as fixture
 from scripts import slopcodebench_runtime as runtime
 from scripts import benchmark_comparison as comparison
+
+SOURCE = Path(__file__).resolve().parents[1]
 
 
 @unittest.skipUnless(os.environ.get('CARRY_SCB_HOSTED_FIXTURE') == '1', 'disposable hosted Docker fixture only')
@@ -179,6 +184,80 @@ class OfficialProtectedRuntimeTests(unittest.TestCase):
         finally:
             subprocess.run(['docker', 'rmi', '-f', oversized_tag, base_tag],
                            check=False, capture_output=True, text=True, timeout=60)
+
+    def test_actual_sharded_image_transfer_execution_and_exact_merge(self):
+        from scripts import slopcodebench_prepare as prepare_mod
+        with tempfile.TemporaryDirectory(dir=self.root) as directory:
+            root = Path(directory)
+            # Prove docker save -> docker load preserves the exact immutable image ID.
+            tarball = root/'prepared-image.tar'
+            subprocess.run(['docker', 'save', '-o', str(tarball), self.prepared['agent_image']],
+                           check=True, capture_output=True, text=True, timeout=120)
+            subprocess.run(['docker', 'load', '-i', str(tarball)],
+                           check=True, capture_output=True, text=True, timeout=120)
+            loaded_id = subprocess.check_output(
+                ['docker', 'image', 'inspect', '--format', '{{.Id}}', self.prepared['agent_image']],
+                text=True).strip()
+            self.assertEqual(loaded_id, self.prepared['agent_image'])
+
+            # Copy prepared receipts into a fresh worker directory and rebind paths.
+            worker_prepared_dir = root/'worker-prepared'
+            worker_prepared_dir.mkdir()
+            shutil.copyfile(self.prepared['prompt'], worker_prepared_dir/'prompt.jinja')
+            shutil.copyfile(self.prepared['environment'], worker_prepared_dir/'environment.yaml')
+            contract = copy.deepcopy(self.contract)
+            contract['repetitions'] = 2
+            contract['settings']['budget_policy'] = 'between-slot-soft'
+            contract_path = worker_prepared_dir/'contract.json'
+            contract_path.write_text(json.dumps(contract, indent=2, sort_keys=True))
+            prepared = prepare_mod.relocate_prepared(
+                self.prepared, worker_prepared_dir,
+                source_root=self.prepared['source_root'],
+                upstream_root=self.prepared['upstream_root'],
+                problems_root=self.prepared['problems_root'],
+            )
+            src_readiness = Path(next(iter(self.prepared['tasks'].values()))['readiness']).parent
+            if src_readiness.is_dir() and any(src_readiness.glob('*.json')):
+                shutil.copytree(src_readiness, worker_prepared_dir/'readiness')
+            else:
+                runtime.preflight(contract, prepared, verify_sources=False, require_readiness=False)
+                runtime.prepare_readiness(contract, prepared)
+            full_plan = runtime.preflight(contract, prepared, verify_sources=False, require_readiness=True)
+
+            shard_dirs = []
+            with fixture.FixtureNetwork(self.provider), patch.dict(os.environ, {}, clear=False):
+                os.environ.pop('BENCHMARK_BUDGET_STATE', None)
+                for idx in (0, 1):
+                    shard_plan = comparison.partition_plan(full_plan, idx, 2)
+                    shard_out = root/f'shard-{idx}'
+                    shard_report = comparison.dispatch(
+                        shard_plan, contract, prepared, shard_out, runtime.run_slot,
+                        budget_usd=5.0, shard_index=idx, shard_count=2)
+                    self.assertEqual(shard_report['shard']['index'], idx)
+                    self.assertEqual(shard_report['shard']['count'], 2)
+                    self.assertEqual(shard_report['expected_records'], 4)
+                    self.assertTrue(shard_report['comparison_valid'])
+                    shard_dirs.append(shard_out)
+
+            merged_out = root/'merged'
+            merge_res = subprocess.run(
+                [sys.executable, '-B', '-m', 'scripts.slopcodebench',
+                 '--contract', str(contract_path),
+                 '--merge-shards', str(shard_dirs[1]), str(shard_dirs[0]),
+                 '--output', str(merged_out)],
+                cwd=SOURCE, capture_output=True, text=True, timeout=60, check=False)
+            self.assertEqual(merge_res.returncode, 0, merge_res.stderr)
+            merged = json.loads(merge_res.stdout)
+            self.assertEqual(merged['shard_count'], 2)
+            self.assertEqual(merged['expected_records'], 8)
+            self.assertTrue(merged['comparison_valid'])
+            self.assertTrue(merged['cost_comparison_complete'])
+            self.assertEqual(merged['paired']['both_resolved'], 4)
+            leftovers = subprocess.check_output(['docker', 'ps', '-aq', '--filter', 'name=carry-scb-'], text=True)
+            self.assertEqual(leftovers.strip(), '')
+            leftover_volumes = subprocess.check_output(
+                ['docker', 'volume', 'ls', '-q', '--filter', 'name=carry-scb-'], text=True)
+            self.assertEqual(leftover_volumes.strip(), '')
 
     def test_actual_native_trace_helpers_use_owned_input_before_read_or_copy(self):
         runtime.activate_upstream(self.prepared)
