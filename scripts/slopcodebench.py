@@ -15,9 +15,9 @@ import sys
 import types
 
 try:
-    from benchmark_comparison import build_plan
+    from benchmark_comparison import build_plan, build_shard_matrix, merge_shards, partition_plan
 except ModuleNotFoundError:
-    from scripts.benchmark_comparison import build_plan
+    from scripts.benchmark_comparison import build_plan, build_shard_matrix, merge_shards, partition_plan
 
 ROOT = Path(__file__).resolve().parents[1]
 LOCK = ROOT / 'benchmarks/slopcodebench/upstream.json'
@@ -142,6 +142,11 @@ def main():
     execution = parser.add_mutually_exclusive_group()
     execution.add_argument('--run', action='store_true')
     execution.add_argument('--prepare-readiness', action='store_true', help='official gold evaluation only; no model calls')
+    execution.add_argument('--shard-matrix', action='store_true', help='emit deterministic hosted shard matrix; no model calls')
+    execution.add_argument('--merge-shards', type=Path, nargs='+', help='merge shard directories into one exact-denominator report')
+    parser.add_argument('--shard-index', type=int, help='0-based shard index (requires --shard-count)')
+    parser.add_argument('--shard-count', type=int, help='total contiguous paired shards (requires --shard-index)')
+    parser.add_argument('--max-shards', type=int, default=18, help='maximum shards for --shard-matrix (1..36)')
     parser.add_argument('--prepared', type=Path, help='immutable prepared runtime manifest; never build on miss')
     parser.add_argument('--output', type=Path, help='new exclusive run directory')
     parser.add_argument('--budget-usd', type=float, help='between-slot stop threshold; NOT a hard provider spending cap')
@@ -151,13 +156,25 @@ def main():
     try:
         contract = json.loads(args.contract.read_text())
         result = plan(contract, include_off=args.include_off)
+        if (args.shard_index is None) != (args.shard_count is None):
+            raise ValueError('--shard-index and --shard-count must be supplied together')
         if args.allow_paid and not args.run:
             raise ValueError('--allow-paid requires --run and a prepared isolated SCB runtime manifest')
-        if args.run or args.prepare_readiness:
+        if args.shard_matrix:
+            if args.shard_index is not None or args.budget_usd is None:
+                raise ValueError('--shard-matrix requires --budget-usd and forbids --shard-index/--shard-count')
+            result = build_shard_matrix(result, max_shards=args.max_shards, budget_usd=args.budget_usd)
+        elif args.merge_shards:
+            if args.shard_index is not None or not args.output:
+                raise ValueError('--merge-shards requires --output and forbids --shard-index/--shard-count')
+            result = merge_shards(contract, result, args.merge_shards, args.output)
+        elif args.run or args.prepare_readiness:
             if not args.prepared:
                 raise ValueError('execution requires --prepared immutable runtime manifest')
             if args.score_root or args.official_report_module:
                 raise ValueError('runtime execution and offline score inspection are separate commands')
+            if args.prepare_readiness and args.shard_index is not None:
+                raise ValueError('--prepare-readiness validates the full frozen selection and cannot be sharded')
             if args.run and (not args.allow_paid or not args.output or args.budget_usd is None):
                 raise ValueError('--run requires --allow-paid, --output and --budget-usd after budget approval')
             try:
@@ -172,7 +189,13 @@ def main():
             if args.prepare_readiness:
                 result = prepare_readiness(contract, prepared)
             else:
-                result = dispatch(result, contract, prepared, args.output, run_slot, budget_usd=args.budget_usd)
+                if args.shard_index is not None:
+                    result = partition_plan(result, args.shard_index, args.shard_count)
+                result = dispatch(result, contract, prepared, args.output, run_slot,
+                                  budget_usd=args.budget_usd,
+                                  shard_index=args.shard_index, shard_count=args.shard_count)
+        elif args.shard_index is not None:
+            result = partition_plan(result, args.shard_index, args.shard_count)
         if bool(args.score_root) != bool(args.official_report_module):
             raise ValueError('score-root and official-report-module must be supplied together')
         if args.score_root:

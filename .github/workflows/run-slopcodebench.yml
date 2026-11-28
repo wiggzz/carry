@@ -23,6 +23,11 @@ on:
         type: string
         required: true
         default: '10'
+      max_shards:
+        description: 'Maximum parallel paired shards on hosted runners (1..36, clamped to pairs)'
+        type: string
+        required: true
+        default: '18'
 
 permissions:
   contents: read
@@ -32,11 +37,14 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  official-scb:
+  prepare:
+    name: Prepare and verify official gold (no secrets)
     runs-on: ubuntu-latest
-    environment: swe-bench
-    # Hosted ceiling, not a reduction to native checkpoint/response/turn limits.
-    timeout-minutes: 360
+    timeout-minutes: 60
+    outputs:
+      matrix: ${{ steps.shards.outputs.matrix }}
+      shard_count: ${{ steps.shards.outputs.shard_count }}
+      per_shard_budget_usd: ${{ steps.shards.outputs.per_shard_budget_usd }}
     env:
       SCB_PYTHON: ${{ github.workspace }}/.scb-upstream/.venv/bin/python
     steps:
@@ -68,12 +76,16 @@ jobs:
       - name: Validate requested stop threshold (no secrets)
         env:
           BUDGET_USD: ${{ inputs.budget_usd }}
+          MAX_SHARDS: ${{ inputs.max_shards }}
         run: |
           python - <<'PY'
-          import math, os
+          import math, os, re
           value = float(os.environ['BUDGET_USD'])
           if not math.isfinite(value) or not 0 < value <= 20:
               raise SystemExit('budget_usd must be positive and at most 20; not a hard cap')
+          raw_shards = os.environ.get('MAX_SHARDS', '18')
+          if not re.fullmatch(r'[0-9]{1,2}', raw_shards) or not 1 <= int(raw_shards) <= 36:
+              raise SystemExit('max_shards must be an integer 1..36')
           PY
       - name: Build this exact source portable Carry (no secrets)
         timeout-minutes: 30
@@ -96,7 +108,7 @@ jobs:
           SCB_OFFICIAL_REPORT_MODULE: ${{ github.workspace }}/.scb-upstream/src/slop_code/evaluation/report.py
           SCB_PINNED_RUNTIME_ROOT: ${{ github.workspace }}/.scb-upstream
           SCB_CARRY_BINARY: ${{ github.workspace }}/target/x86_64-unknown-linux-musl/release/carry
-        run: '"$SCB_PYTHON" -B -m unittest -v scripts.test_slopcodebench_prepare scripts.test_slopcodebench_dependencies scripts.test_slopcodebench_cohort scripts.test_slopcodebench_cohort_readiness scripts.test_slopcodebench_cohort_runtime scripts.test_slopcodebench_workflow scripts.test_slopcodebench scripts.test_slopcodebench_runtime_cli'
+        run: '"$SCB_PYTHON" -B -m unittest -v scripts.test_slopcodebench_prepare scripts.test_slopcodebench_dependencies scripts.test_slopcodebench_sharding scripts.test_slopcodebench_cohort scripts.test_slopcodebench_cohort_readiness scripts.test_slopcodebench_cohort_runtime scripts.test_slopcodebench_workflow scripts.test_slopcodebench scripts.test_slopcodebench_runtime_cli'
       - name: Real native images and ALL selected official offline gold evaluations (no secrets)
         timeout-minutes: 45
         env:
@@ -111,23 +123,225 @@ jobs:
             --selection "$SCB_SELECTION" --repetitions "$SCB_REPETITIONS" \
             --carry "$PWD/target/x86_64-unknown-linux-musl/release/carry" \
             2>&1 | tee "$SCB_OUTPUT/preparation.log"
-      # The Environment key is exposed ONLY after genuine offline gold readiness.
+      - name: Compute deterministic shard matrix (no secrets)
+        id: shards
+        env:
+          BUDGET_USD: ${{ inputs.budget_usd }}
+          MAX_SHARDS: ${{ inputs.max_shards }}
+        run: |
+          set -euo pipefail
+          "$SCB_PYTHON" -B -m scripts.slopcodebench \
+            --contract "$SCB_OUTPUT/prepared/contract.json" \
+            --shard-matrix --max-shards "$MAX_SHARDS" --budget-usd "$BUDGET_USD" \
+            > "$SCB_OUTPUT/prepared/shard-matrix.json"
+          "$SCB_PYTHON" - <<'PY'
+          import json, os
+          from pathlib import Path
+          data = json.loads((Path(os.environ['SCB_OUTPUT'])/'prepared/shard-matrix.json').read_text())
+          with Path(os.environ['GITHUB_OUTPUT']).open('a') as sink:
+              sink.write('matrix=' + json.dumps({'include': data['include']}, separators=(',', ':')) + '\n')
+              sink.write(f"shard_count={data['shard_count']}\n")
+              sink.write(f"per_shard_budget_usd={data['per_shard_budget_usd']}\n")
+          PY
+      - name: Package immutable prepared image for shard workers (no secrets)
+        if: ${{ inputs.execute_paid }}
+        run: |
+          set -euo pipefail
+          IMAGE_ID=$("$SCB_PYTHON" -c "import json, os; from pathlib import Path; print(json.loads((Path(os.environ['SCB_OUTPUT'])/'prepared/prepared.json').read_text())['agent_image'])")
+          docker save "$IMAGE_ID" | gzip -1 > "$SCB_OUTPUT/prepared-image.tar.gz"
+          (cd "$SCB_OUTPUT" && sha256sum prepared-image.tar.gz > prepared-image.tar.gz.sha256)
+      - name: Upload prepared bundle for shard workers (no secrets)
+        if: ${{ inputs.execute_paid }}
+        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08
+        with:
+          name: scb-prepared-bundle-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/official-scb/prepared/contract.json
+            ${{ runner.temp }}/official-scb/prepared/prepared.json
+            ${{ runner.temp }}/official-scb/prepared/selection.json
+            ${{ runner.temp }}/official-scb/prepared/prompt.jinja
+            ${{ runner.temp }}/official-scb/prepared/environment.yaml
+            ${{ runner.temp }}/official-scb/prepared/readiness
+            ${{ runner.temp }}/official-scb/prepared/shard-matrix.json
+            ${{ runner.temp }}/official-scb/prepared-image.tar.gz
+            ${{ runner.temp }}/official-scb/prepared-image.tar.gz.sha256
+          if-no-files-found: error
+          retention-days: 1
+      - name: Retain bounded public preparation and gold evidence
+        if: always()
+        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08
+        with:
+          name: official-scb-prepare-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/official-scb/preparation.log
+            ${{ runner.temp }}/official-scb/prepared/contract.json
+            ${{ runner.temp }}/official-scb/prepared/prepared.json
+            ${{ runner.temp }}/official-scb/prepared/selection.json
+            ${{ runner.temp }}/official-scb/prepared/readiness
+            ${{ runner.temp }}/official-scb/prepared/shard-matrix.json
+          if-no-files-found: warn
+          retention-days: 14
+
+  run-shard:
+    name: Shard ${{ matrix.label }} (${{ matrix.index }}/${{ matrix.count }})
+    needs: prepare
+    if: ${{ inputs.execute_paid }}
+    runs-on: ubuntu-latest
+    environment: swe-bench
+    # Hosted ceiling per shard; paired shards keep each job well under 6h.
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    env:
+      SCB_PYTHON: ${{ github.workspace }}/.scb-upstream/.venv/bin/python
+    steps:
+      - name: Initialize shard output directory
+        env:
+          SCB_OUTPUT: ${{ runner.temp }}/official-scb
+        run: printf 'SCB_OUTPUT=%s\n' "$SCB_OUTPUT" >> "$GITHUB_ENV"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Pinned official runner
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: SprocketLab/slop-code-bench
+          ref: af5a9cbc311605b5cceb80200ca9832bdff2d7b1
+          path: .scb-upstream
+          persist-credentials: false
+      - name: Pinned official problems (never mounted into agent)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: gabeorlanski/scb-problems
+          ref: 9cd9ca3a51c3d3e2a99d2488a25baf73a2204451
+          path: .scb-problems
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+      - name: Install official locked runner (no secrets)
+        run: |
+          set -euo pipefail
+          python -m pip install uv==0.9.7
+          uv sync --project .scb-upstream --frozen --no-dev
+      - name: Download prepared bundle (no secrets)
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: scb-prepared-bundle-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/official-scb
+      - name: Load immutable prepared images and verify worker preflight (no secrets)
+        run: |
+          set -euo pipefail
+          (cd "$SCB_OUTPUT" && sha256sum -c prepared-image.tar.gz.sha256)
+          gzip -dc "$SCB_OUTPUT/prepared-image.tar.gz" | docker load
+          rm -f "$SCB_OUTPUT/prepared-image.tar.gz"
+          "$SCB_PYTHON" - <<'PY'
+          import json, os, subprocess
+          from pathlib import Path
+          from scripts import slopcodebench_evaluator as evaluator
+          from scripts import slopcodebench_prepare as prepare_mod
+          from scripts import slopcodebench_runtime as runtime
+          output = Path(os.environ['SCB_OUTPUT'])
+          prepared_dir = output/'prepared'
+          workspace = Path.cwd()
+          subprocess.run(['docker', 'pull', prepare_mod.NODE_BASE], check=True)
+          evaluator_identity = evaluator.install(workspace/'.scb-upstream')
+          contract = json.loads((prepared_dir/'contract.json').read_text())
+          if contract.get('evaluator_identity') != evaluator_identity:
+              raise SystemExit('worker evaluator identity differs from frozen preparation')
+          prepared = prepare_mod.relocate_prepared(
+              json.loads((prepared_dir/'prepared.json').read_text()),
+              prepared_dir,
+              source_root=workspace,
+              upstream_root=workspace/'.scb-upstream',
+              problems_root=workspace/'.scb-problems',
+          )
+          (prepared_dir/'prepared.json').write_text(json.dumps(prepared, indent=2, sort_keys=True)+'\n')
+          runtime.preflight(contract, prepared, require_readiness=True)
+          PY
+      # The Environment key is exposed ONLY after verified preflight on the loaded immutable image.
       # Neither the agent image nor evaluator receives this provider credential.
       - name: Explicitly authorized real paired execution
-        if: ${{ inputs.execute_paid }}
         env:
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
-          BUDGET_USD: ${{ inputs.budget_usd }}
+          SHARD_INDEX: ${{ matrix.index }}
+          SHARD_COUNT: ${{ matrix.count }}
+          SHARD_BUDGET_USD: ${{ needs.prepare.outputs.per_shard_budget_usd }}
         run: |
           set -euo pipefail
           test -n "$OPENAI_API_KEY"
           "$SCB_PYTHON" -B -m scripts.slopcodebench \
             --contract "$SCB_OUTPUT/prepared/contract.json" \
             --prepared "$SCB_OUTPUT/prepared/prepared.json" \
-            --run --allow-paid --budget-usd "$BUDGET_USD" --output "$SCB_OUTPUT/paired" \
-            > "$SCB_OUTPUT/paired-summary.json"
+            --run --allow-paid \
+            --shard-index "$SHARD_INDEX" --shard-count "$SHARD_COUNT" \
+            --budget-usd "$SHARD_BUDGET_USD" \
+            --output "$SCB_OUTPUT/shard" \
+            > "$SCB_OUTPUT/shard-summary.json"
+      - name: Retain bounded shard outcome evidence
+        if: always()
+        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08
+        with:
+          name: official-scb-shard-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.index }}
+          path: |
+            ${{ runner.temp }}/official-scb/shard
+            ${{ runner.temp }}/official-scb/shard-summary.json
+          if-no-files-found: warn
+          retention-days: 14
+
+  merge:
+    name: Merge shards and verify fixed denominator (no secrets)
+    needs: [prepare, run-shard]
+    if: ${{ always() && needs.prepare.result == 'success' && inputs.execute_paid }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      SCB_PYTHON: python3
+    steps:
+      - name: Initialize merge output directory
+        env:
+          SCB_OUTPUT: ${{ runner.temp }}/official-scb
+        run: printf 'SCB_OUTPUT=%s\n' "$SCB_OUTPUT" >> "$GITHUB_ENV"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+      - name: Download preparation receipts (no secrets)
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: official-scb-prepare-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/official-scb
+      - name: Download all shard outcome artifacts (no secrets)
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: official-scb-shard-${{ github.run_id }}-${{ github.run_attempt }}-*
+          path: ${{ runner.temp }}/official-scb/shards
+      - name: Merge shard outcomes with exact-denominator validation (no secrets)
+        env:
+          EXPECTED_SHARDS: ${{ needs.prepare.outputs.shard_count }}
+        run: |
+          set -euo pipefail
+          "$SCB_PYTHON" - <<'PY'
+          import os, subprocess, sys
+          from pathlib import Path
+          output = Path(os.environ['SCB_OUTPUT'])
+          expected = int(os.environ['EXPECTED_SHARDS'])
+          shard_dirs = [p.parent for p in sorted((output/'shards').glob('*/shard/plan.json'))]
+          if len(shard_dirs) != expected:
+              raise SystemExit(f'expected {expected} shard artifacts, found {len(shard_dirs)}')
+          result = subprocess.run(
+              [sys.executable, '-B', '-m', 'scripts.slopcodebench',
+               '--contract', str(output/'prepared/contract.json'),
+               '--merge-shards', *[str(d) for d in shard_dirs],
+               '--output', str(output/'paired')],
+              check=True, capture_output=True, text=True,
+          )
+          (output/'paired-summary.json').write_text(result.stdout)
+          PY
       - name: Reject incomplete or unpriced comparison (no secrets)
-        if: ${{ inputs.execute_paid }}
         run: |
           "$SCB_PYTHON" - <<'PY'
           import json, os
@@ -166,6 +380,8 @@ jobs:
             ${{ runner.temp }}/official-scb/prepared/prepared.json
             ${{ runner.temp }}/official-scb/prepared/selection.json
             ${{ runner.temp }}/official-scb/prepared/readiness
+            ${{ runner.temp }}/official-scb/prepared/shard-matrix.json
+            ${{ runner.temp }}/official-scb/shards
             ${{ runner.temp }}/official-scb/paired
             ${{ runner.temp }}/official-scb/paired-summary.json
           if-no-files-found: warn

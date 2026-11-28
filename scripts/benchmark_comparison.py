@@ -6,7 +6,7 @@ import json
 import math
 import re
 from collections import Counter
-from decimal import Decimal
+from decimal import Decimal, ROUND_DOWN
 from pathlib import Path
 from statistics import median
 
@@ -93,6 +93,75 @@ def build_plan(contract, *, include_off=False):
             'arms': arms, 'slots': slots,
             'expected_records': sum(len(s['checkpoints']) for s in slots),
             'paid_dispatch': False}
+
+
+def ordered_pairs(plan):
+    """Canonical ordered (repetition, task_id) pairs so paired arms stay together."""
+    return list(dict.fromkeys((slot['repetition'], slot['task_id']) for slot in plan['slots']))
+
+
+def partition_plan(plan, shard_index, shard_count):
+    """Deterministically slice a plan into contiguous paired shards."""
+    if type(shard_count) is not int or type(shard_index) is not int:
+        raise ValueError('shard_index and shard_count must be integers')
+    pairs = ordered_pairs(plan)
+    if not 1 <= shard_count <= len(pairs):
+        raise ValueError(f'shard_count must be 1..{len(pairs)} (no empty shards)')
+    if not 0 <= shard_index < shard_count:
+        raise ValueError(f'shard_index must be 0..{shard_count - 1}')
+    base, extra = divmod(len(pairs), shard_count)
+    start = shard_index * base + min(shard_index, extra)
+    end = start + base + (1 if shard_index < extra else 0)
+    chosen = set(pairs[start:end])
+    slots = [slot for slot in plan['slots'] if (slot['repetition'], slot['task_id']) in chosen]
+    return {
+        **plan,
+        'slots': slots,
+        'expected_records': sum(len(slot['checkpoints']) for slot in slots),
+        'shard': {
+            'index': shard_index,
+            'count': shard_count,
+            'total_expected_records': plan['expected_records'],
+        },
+    }
+
+
+def build_shard_matrix(plan, *, max_shards, budget_usd):
+    """Build a deterministic GitHub Actions matrix and conservative per-shard stop threshold."""
+    if type(max_shards) is not int or not 1 <= max_shards <= 36:
+        raise ValueError('max_shards must be an integer 1..36')
+    if type(budget_usd) not in (int, float) or not math.isfinite(budget_usd) or not 0 < budget_usd <= 20:
+        raise ValueError('budget_usd must be positive and at most 20')
+    pairs = ordered_pairs(plan)
+    if not pairs:
+        raise ValueError('plan has no paired slots')
+    shard_count = min(max_shards, len(pairs))
+    per_shard = (Decimal(str(budget_usd)) / Decimal(shard_count)).quantize(Decimal('0.0001'), rounding=ROUND_DOWN)
+    if per_shard <= 0:
+        raise ValueError('per-shard budget threshold must be positive')
+    include = []
+    for idx in range(shard_count):
+        shard = partition_plan(plan, idx, shard_count)
+        shard_pairs = ordered_pairs(shard)
+        tasks = list(dict.fromkeys(task_id for _, task_id in shard_pairs))
+        reps = list(dict.fromkeys(rep for rep, _ in shard_pairs))
+        if len(shard_pairs) == 1:
+            rep, task_id = shard_pairs[0]
+            label = f'{idx:02d}-{task_id}-r{rep}'
+        else:
+            label = f'{idx:02d}-{tasks[0]}+{len(shard_pairs) - 1}'
+        include.append({
+            'index': idx,
+            'count': shard_count,
+            'label': label,
+            'tasks': tasks,
+            'repetitions': reps,
+        })
+    return {
+        'shard_count': shard_count,
+        'per_shard_budget_usd': float(per_shard),
+        'include': include,
+    }
 
 
 def measured_sum(rows, key):
@@ -241,7 +310,7 @@ def summarize(plan, records):
             'rewrite_efficacy_observed': bool(arms['compact']['committed_rewrites'])}
 
 
-def dispatch(plan, contract, prepared, output, runner, *, budget_usd):
+def dispatch(plan, contract, prepared, output, runner, *, budget_usd, shard_index=None, shard_count=None):
     """Shared bounded paired execution; the lane supplies its existing runner.
 
     The default shared authority escrows each gateway lifetime. Explicit SCB
@@ -250,7 +319,11 @@ def dispatch(plan, contract, prepared, output, runner, *, budget_usd):
     """
     import time
     import os
+    if (shard_index is None) != (shard_count is None):
+        raise ValueError('shard_index and shard_count must be supplied together')
     canonical = build_plan(contract, include_off=any(a['name'] == 'forward-only' for a in plan['arms']))
+    if shard_index is not None:
+        canonical = partition_plan(canonical, shard_index, shard_count)
     if any(plan.get(key) != value for key, value in canonical.items()):
         raise ValueError('execution plan differs from the frozen contract')
     try:
@@ -318,6 +391,83 @@ def dispatch(plan, contract, prepared, output, runner, *, budget_usd):
     report.update(cohort_wall_seconds=time.monotonic()-started, stop_reason=stopped,
                   budget_usd=budget_usd, budget_kind='between-slot-soft-not-hard-cap' if soft_budget
                   else 'shared-conservative-inflight-escrow-not-invoice')
+    if shard_index is not None:
+        report['shard'] = plan['shard']
+    (output/'report.json').write_text(json.dumps(report, indent=2, sort_keys=True, allow_nan=False)+'\n')
+    return report
+
+
+def merge_shards(contract, full_plan, shard_dirs, output):
+    """Reconcile every contiguous shard into one exact-denominator report, failing closed."""
+    canonical = build_plan(contract, include_off=any(a['name'] == 'forward-only' for a in full_plan['arms']))
+    if any(full_plan.get(key) != value for key, value in canonical.items()):
+        raise ValueError('merge plan differs from the frozen contract')
+    dirs = [Path(d) for d in shard_dirs]
+    if not dirs:
+        raise ValueError('at least one shard directory is required')
+    by_index = {}
+    expected_count = None
+    for shard_dir in dirs:
+        shard_contract = json.loads((shard_dir/'contract.json').read_text())
+        if shard_contract != contract:
+            raise ValueError(f'shard contract differs from frozen contract: {shard_dir}')
+        shard_plan = json.loads((shard_dir/'plan.json').read_text())
+        meta = shard_plan.get('shard')
+        if not isinstance(meta, dict):
+            raise ValueError(f'missing shard metadata: {shard_dir}')
+        idx, count = meta.get('index'), meta.get('count')
+        if type(idx) is not int or type(count) is not int or count < 1 or not 0 <= idx < count:
+            raise ValueError(f'invalid shard identity: {shard_dir}')
+        if expected_count is None:
+            expected_count = count
+        elif count != expected_count:
+            raise ValueError('shard_count disagrees across shard artifacts')
+        if idx in by_index:
+            raise ValueError(f'duplicate shard index {idx}')
+        expected_shard_plan = partition_plan(full_plan, idx, count)
+        if any(shard_plan.get(key) != value for key, value in expected_shard_plan.items()):
+            raise ValueError(f'shard {idx} plan differs from canonical partition')
+        rows = [json.loads(line) for line in (shard_dir/'records.jsonl').read_text().splitlines() if line.strip()]
+        validate_records(expected_shard_plan, rows)
+        shard_report = None
+        report_path = shard_dir/'report.json'
+        if report_path.is_file():
+            shard_report = json.loads(report_path.read_text())
+        by_index[idx] = (rows, shard_report)
+    if expected_count != len(dirs) or set(by_index) != set(range(expected_count)):
+        missing = sorted(set(range(expected_count or 0)) - set(by_index))
+        raise ValueError(f'incomplete shard set; missing shard indices: {missing}')
+    merged_rows = []
+    shard_summaries = []
+    for idx in range(expected_count):
+        rows, shard_report = by_index[idx]
+        merged_rows.extend(rows)
+        shard_summaries.append({
+            'index': idx,
+            'records': len(rows),
+            'stop_reason': shard_report.get('stop_reason') if isinstance(shard_report, dict) else None,
+            'budget_usd': shard_report.get('budget_usd') if isinstance(shard_report, dict) else None,
+            'wall_seconds': shard_report.get('cohort_wall_seconds') if isinstance(shard_report, dict) else None,
+        })
+    report = summarize(full_plan, merged_rows)
+    walls = [s['wall_seconds'] for s in shard_summaries if s['wall_seconds'] is not None]
+    budgets = [s['budget_usd'] for s in shard_summaries if s['budget_usd'] is not None]
+    stop_reasons = [f'shard {s["index"]}: {s["stop_reason"]}' for s in shard_summaries if s['stop_reason']]
+    report.update(
+        shard_count=expected_count,
+        shards=shard_summaries,
+        max_shard_wall_seconds=max(walls) if walls else None,
+        sum_shard_wall_seconds=sum(walls) if walls else None,
+        budget_usd=float(sum(Decimal(str(b)) for b in budgets)) if len(budgets) == expected_count else None,
+        budget_kind='per-shard-between-slot-soft-not-hard-cap',
+        stop_reason='; '.join(stop_reasons) if stop_reasons else None,
+    )
+    output = Path(output)
+    output.mkdir(parents=True, exist_ok=False)
+    (output/'plan.json').write_text(json.dumps(full_plan, indent=2, sort_keys=True)+'\n')
+    (output/'contract.json').write_text(json.dumps(contract, indent=2, sort_keys=True)+'\n')
+    (output/'records.jsonl').write_text(
+        ''.join(json.dumps(row, sort_keys=True, allow_nan=False)+'\n' for row in merged_rows))
     (output/'report.json').write_text(json.dumps(report, indent=2, sort_keys=True, allow_nan=False)+'\n')
     return report
 

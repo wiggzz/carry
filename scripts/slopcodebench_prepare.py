@@ -194,6 +194,24 @@ RUN chmod 0555 /opt/swebench-harness/bin/carry
     return contract, prepared
 
 
+def relocate_prepared(prepared, prepared_dir, *, source_root, upstream_root, problems_root):
+    """Rebind local runner filesystem paths in prepared.json without mutating hashes or digests."""
+    prepared_dir = Path(prepared_dir).resolve()
+    return {
+        **prepared,
+        'source_root': str(Path(source_root).resolve()),
+        'upstream_root': str(Path(upstream_root).resolve()),
+        'problems_root': str(Path(problems_root).resolve()),
+        'prompt': str(prepared_dir/'prompt.jinja'),
+        'environment': str(prepared_dir/'environment.yaml'),
+        'selection': str(prepared_dir/'selection.json'),
+        'tasks': {
+            task_id: {**info, 'readiness': str(prepared_dir/'readiness'/f'{task_id}.json')}
+            for task_id, info in prepared['tasks'].items()
+        },
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', type=Path, required=True)
