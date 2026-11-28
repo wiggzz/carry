@@ -18,7 +18,7 @@ import sys
 import uuid
 
 from scripts import slopcodebench_runtime as runtime
-from scripts.slopcodebench import plan
+from scripts.slopcodebench import plan, session_mode
 from scripts.benchmark_comparison import fingerprint, validate_selection
 
 SOURCE = Path(__file__).resolve().parents[1]
@@ -69,6 +69,7 @@ def prepare(root, upstream, problems, carry, *, selection_path=None, repetitions
         raise ValueError('real image preparation requires a disposable GitHub-hosted runner')
     root, upstream, problems, carry = (Path(p).resolve() for p in (root, upstream, problems, carry))
     selection = json.loads(Path(selection_path or SELECTION).read_text())
+    mode = session_mode(selection)
     tasks = selection.get('problems') if 'problems' in selection else [
         {'id': selection['problem'], 'checkpoints': selection['checkpoints'],
          'problem_tree_sha': selection['problem_tree_sha']}]
@@ -175,7 +176,7 @@ RUN chmod 0555 /opt/swebench-harness/bin/carry
                     'auth_mode': 'api-key', 'native_config': {}, 'timeout_seconds': definition['timeout_seconds'],
                     'retries': 0, 'concurrency': 1, 'budget_policy': 'between-slot-soft',
                     'scb_pass_policy': definition['pass_policy'],
-                    'scb_correctness_policy': 'all-cases'},
+                    'scb_correctness_policy': 'all-cases', 'session_mode': mode},
                 'proxy': {'CARRY_PROXY_CLASSIFIER_MODEL': selection['reviewer_model'],
                           'CARRY_PROXY_CLASSIFIER_EFFORT': selection['reviewer_reasoning']}}
     prepared = {'source_root': str(SOURCE), 'upstream_root': str(upstream), 'problems_root': str(problems),

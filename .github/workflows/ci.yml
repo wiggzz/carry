@@ -551,7 +551,9 @@ jobs:
             ${{ runner.temp }}/scb-protected-synthetic/late-reviewer
             ${{ runner.temp }}/scb-protected-synthetic/late-reviewer-final
             ${{ runner.temp }}/scb-protected-synthetic/paired
+            ${{ runner.temp }}/scb-protected-synthetic/continuous-paired
             ${{ runner.temp }}/scb-protected-synthetic/provider-synthetic.log
+            ${{ runner.temp }}/scb-protected-synthetic/provider-synthetic-continuous.log
             ${{ runner.temp }}/scb-protected-synthetic/swe-native
           if-no-files-found: warn
           retention-days: 7

@@ -24,13 +24,13 @@ try:
     from scripts import proxy_benchmark, swebench_smoke
     from scripts import slopcodebench_evaluator as evaluator
     from scripts.benchmark_comparison import fingerprint
-    from scripts.slopcodebench import has_executed_tests
+    from scripts.slopcodebench import has_executed_tests, session_mode
 except ModuleNotFoundError:
     import slopcodebench_evaluator as evaluator
     import proxy_benchmark
     import swebench_smoke
     from benchmark_comparison import fingerprint
-    from slopcodebench import has_executed_tests
+    from slopcodebench import has_executed_tests, session_mode
 
 
 def tree_digest(root):
@@ -108,7 +108,8 @@ def preflight(contract, prepared, *, execute=subprocess.run, verify_sources=True
     result = plan(contract)
     if 'study_selection_sha256' in contract:
         selection = json.loads(Path(prepared['selection']).read_text())
-        if fingerprint(selection) != contract['study_selection_sha256']:
+        if (fingerprint(selection) != contract['study_selection_sha256']
+                or session_mode(selection) != session_mode(contract['settings'])):
             raise ValueError('frozen study selection changed since preparation')
     evaluator.validate_binding(contract, prepared)
     if contract.get('dependency_preparation') != prepared.get('dependency_preparation'):
@@ -214,7 +215,7 @@ def owned_codex_trace_method(method):
 
 
 @contextmanager
-def protected_runtimes(network, prepared, *, execute=subprocess.run, on_invocation=None):
+def protected_runtimes(network, prepared, *, execute=subprocess.run):
     """Use SCB's runtime registries and volume builder, not its unrestricted launcher.
 
     The official streaming runtime, workspace, HOME and .codex mount persist
@@ -395,11 +396,10 @@ def protected_runtimes(network, prepared, *, execute=subprocess.run, on_invocati
                 tokens = shlex.split(command)
                 if tokens[:2] != ['codex', 'exec']:
                     raise ValueError('only the official native Codex exec contract is allowed')
-                resume = tokens[2:4] == ['resume', '--last']
+                resume = (len(tokens) >= 5 and tokens[2] == 'resume'
+                          and (tokens[3] == '--last' or is_thread_id(tokens[3])))
                 if not resume:
                     new_conversation(network, execute=execute)
-                if on_invocation:
-                    on_invocation(resume)
                 for event in super().stream(command, env, timeout):
                     if event.kind == 'finished' and event.result.timed_out:
                         # Killing docker exec alone does not kill its children.
@@ -512,6 +512,25 @@ def reconcile_events(times, owners, observed, events, checkpoint):
         observed[key] = max(observed.get(key, 0), count)
 
 
+def is_thread_id(value):
+    return isinstance(value, str) and re.fullmatch(
+        r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}', value) is not None
+
+
+def started_thread(stdout):
+    ids = []
+    for line in stdout.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(event, dict) and event.get('type') == 'thread.started':
+            ids.append(event.get('thread_id'))
+    if len(ids) != 1 or not is_thread_id(ids[0]):
+        raise ValueError('continuous SCB requires one valid native Codex thread.started event per invocation')
+    return ids[0]
+
+
 def run_slot(contract, slot, prepared, output):
     """Run the official AgentRunner/CodexAgent, retaining every failed checkpoint."""
     from slop_code.agent_runner.agents.codex.agent import CodexAgent, CodexModelProvider
@@ -520,6 +539,8 @@ def run_slot(contract, slot, prepared, output):
     from slop_code.agent_runner import runner as official
     from slop_code.evaluation import CorrectnessResults
     from slop_code.evaluation import PassPolicy
+    settings = contract['settings']
+    mode = session_mode(settings)
     problem, environment, policy = official_components(prepared, contract, slot['task_id'])
     correctness = PassPolicy(contract['settings'].get('scb_correctness_policy', policy.value))
     output.mkdir(parents=True, exist_ok=False)
@@ -533,19 +554,50 @@ def run_slot(contract, slot, prepared, output):
     network = None
     original_eval = official.evaluate_agent_snapshot
     active = None
-    first = True
+
+    class CheckpointAgent(CodexAgent):
+        thread_id = None
+
+        def run_checkpoint(self, task):
+            nonlocal active
+            first = not times
+            active = slot['checkpoints'][len(times)]
+            mark = time.monotonic()
+            times[active] = {'started': mark, 'setup_seconds': mark-started if first else 0.0}
+            return super().run_checkpoint(task)
+
+        def _run_invocation(self, task, *, resume=False):
+            if mode == 'official':
+                return super()._run_invocation(task, resume=resume)
+            resume = resume or len(times) > 1
+            if resume and self.thread_id is None:
+                raise ValueError('continuous SCB cannot resume without its original Codex thread')
+            result = super()._run_invocation(task, resume=resume)
+            observed_thread = started_thread(result.stdout)
+            if resume and observed_thread != self.thread_id:
+                raise ValueError('continuous SCB returned a different Codex thread on resume')
+            self.thread_id = times[active]['codex_thread_id'] = observed_thread
+            return result
+
+        def _build_command(self, task, *, resume=False):
+            argv = super()._build_command(task, resume=resume)
+            if mode == 'continuous' and resume:
+                argv[3] = self.thread_id  # Replace the pinned adapter's --last with an exact UUID.
+            return argv
+
+        def _read_latest_trace_usage(self):
+            # A resumed rollout contains earlier invocations. Use per-invocation
+            # stdout for native stats; benchmark cost uses trusted gateway receipts.
+            if mode == 'continuous':
+                return None, None
+            return super()._read_latest_trace_usage()
+
     with scoped_env(values):
         try:
             network = swebench_smoke.start_agent_network(identity=slot['namespace'],
                 proxy_image=prepared['gateway_image'], proxy_script=Path(prepared['source_root'])/'scripts/openai_proxy.js',
                 carry_image=prepared['carry_image'], state_dir=state,
                 expected_primary_model=contract['settings']['model'])
-            def invocation(resume):
-                nonlocal active, first
-                if not resume:
-                    active = slot['checkpoints'][len(times)]
-                    times[active] = {'started': time.monotonic(), 'setup_seconds': time.monotonic()-started if first else 0.0}
-                    first = False
             def evaluate(checkpoint, save_dir, snapshot_dir, problem, environment):
                 mark = time.monotonic()
                 item = times.setdefault(checkpoint.name, {'started': started, 'setup_seconds': None})
@@ -562,8 +614,7 @@ def run_slot(contract, slot, prepared, output):
                     reconcile_events(times, owners, observed, events, checkpoint.name)
             credential = ProviderCredential(provider='carry_benchmark', credential_type=CredentialType.ENV_VAR,
                                             value=network['client_token'], source='scoped', destination_key='OPENAI_API_KEY')
-            settings = contract['settings']
-            agent = CodexAgent(problem_name=problem.name, verbose=False, image=prepared['agent_image'],
+            agent = CheckpointAgent(problem_name=problem.name, verbose=False, image=prepared['agent_image'],
                 cost_limits=AgentCostLimits(cost_limit=0, net_cost_limit=0, max_retries=settings['retries']),
                 pricing=None, credential=credential, binary='codex',
                 model=settings['model'], timeout=settings['timeout_seconds'], thinking=settings['reasoning'],
@@ -574,7 +625,7 @@ def run_slot(contract, slot, prepared, output):
                 skip_evaluation=False, concurrent_evaluation=False, agent_type='codex',
                 agent_version=settings['codex_version'], model_name=settings['model'])
             official.evaluate_agent_snapshot = evaluate
-            with protected_runtimes(network, prepared, on_invocation=invocation):
+            with protected_runtimes(network, prepared):
                 official_output = output/'official'
                 official_output.mkdir()
                 official.AgentRunner(spec, agent, official_output, queue.Queue()).run()
@@ -609,6 +660,8 @@ def run_slot(contract, slot, prepared, output):
                'selected_rewrites': None, 'committed_rewrites': None,
                'dispatched_rewrites': 0 if slot['proxy_mode'] == 'disabled' else item.get('dispatched_rewrites'),
                'native_compactions': item.get('native_compactions')}
+        if mode == 'continuous':
+            row['codex_thread_id'] = item.get('codex_thread_id')
         directory = output/'official'/checkpoint
         try:
             report = CorrectnessResults.from_dir(directory)

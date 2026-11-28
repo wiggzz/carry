@@ -30,8 +30,16 @@ LIFECYCLE = {
 }
 
 
+def session_mode(settings):
+    mode = settings.get('session_mode', 'official')
+    if mode not in ('official', 'continuous'):
+        raise ValueError('SCB session_mode must be official or continuous')
+    return mode
+
+
 def plan(contract, *, include_off=False):
     lock = json.loads(LOCK.read_text())
+    mode = session_mode(contract['settings'])
     if contract['settings'].get('budget_policy', 'shared-escrow') not in {'shared-escrow', 'between-slot-soft'}:
         raise ValueError('unsupported SCB budget policy')
     if (contract['benchmark'] != 'slopcodebench'
@@ -46,8 +54,11 @@ def plan(contract, *, include_off=False):
             'any', 'any-case', 'all-cases', 'all-non-error-cases',
             'core-cases', 'any-core-cases', 'all-core-cases'}:
         raise ValueError('SCB requires a pinned official correctness policy')
+    lifecycle = {**LIFECYCLE, 'session_mode': mode}
+    if mode == 'continuous':
+        lifecycle.update(checkpoint_conversation='resume-thread', retry_conversation='resume-thread')
     return {**build_plan(contract, include_off=include_off), 'upstream': lock,
-            'lifecycle': LIFECYCLE,
+            'lifecycle': lifecycle,
             'readiness_requirements': ['immutable prepared agent/evaluator/gateway/Carry images',
                                        'exact native binary, upstream and problem definitions',
                                        'official offline gold readiness receipts',

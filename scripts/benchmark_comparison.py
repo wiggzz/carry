@@ -297,6 +297,7 @@ def summarize(plan, records):
                 else 'matched-official-outcomes-with-observed-rewrite'),
             'timing_basis': 'summed-checkpoint-intervals-not-cohort-wall',
             'benchmark': plan['benchmark'], 'evidence_kind': plan['evidence_kind'],
+            **({'lifecycle': plan['lifecycle']} if 'lifecycle' in plan else {}),
             'expected_records': len(expected),
             'cost_basis': 'modeled-standard-api-usd-not-invoice',
             'infrastructure_cost_included': False, 'arms': arms, 'paired': dict(paired),

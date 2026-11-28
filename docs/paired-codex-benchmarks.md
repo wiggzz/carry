@@ -259,8 +259,13 @@ Execution uses the actual official `AgentRunner`, `CodexAgent`, streaming
 runtime and checkpoint scorer, with a narrow protected runtime factory instead
 of a copied problem loop or new scorer. Upstream preserves workspace and HOME
 within one problem, but starts a **fresh native `codex exec` per checkpoint**.
-Only official retry uses `exec resume --last`. Carry's conversation owner rotates
-at each fresh native exec and stays unchanged for a retry. Gold/evaluation
+In the default `official` mode, only retry uses `exec resume --last`.
+A selection can set `"session_mode": "continuous"` to opt both arms into a
+**continuous-session SCB variant**: checkpoints after the first resume its
+exact Codex thread UUID. Carry's conversation owner rotates only on a fresh
+exec. Every arm and repetition starts with a fresh workspace, home, and
+gateway. Checkpoint prompts, order, evaluator, and deadlines stay unchanged;
+gateway receipts are still attributed to individual checkpoints. Gold/evaluation
 containers have no network or provider credentials; solving containers see only
 scoped gateway tokens and an internal gateway network. Cleanup fails closed.
 The offline `--score-root` plus `--official-report-module` path is inspection
@@ -278,13 +283,16 @@ authorize paid execution or merging.
 - Default `execute_paid: false` builds this source's portable Carry, installs the
   pinned runner via `uv sync --frozen --no-dev`, builds real native Codex **0.147.0**
   and evaluator images, and invokes the existing `--prepare-readiness` CLI. It does
-  not receive a provider key. All six official gold checkpoints must actually
+  not receive a provider key. All selected gold checkpoints must actually
   execute tests and pass all tested cases; collection/skips alone cannot qualify.
 - The committed [selection](../benchmarks/slopcodebench/luna-cfgpipe.json) is the
   original pre-outcome study selection, copied unchanged: full `cfgpipe`, six
   checkpoints, twelve checkpoint/arm outcomes, Luna/medium primary and Luna/low
   reviewer. Both arms consume one generated contract and the same inspected image
-  config IDs. There is no fixture Codex, fixture provider, or Sol role override.
+  config IDs. The [continuous pilot selection](../benchmarks/slopcodebench/sol-circuit-eval-continuous.json)
+  instead freezes all eight `circuit_eval` checkpoints with Sol/medium primary
+  in both arms and Luna/low reviewer on Carry. Use `repetitions: '3'` for three
+  pairs (48 checkpoint outcomes). Neither selection uses a fixture Codex or provider.
 - The helper loads **the pinned CLI `RunConfig` defaults**, official prompt and
   environment, official Codex checkpoint timeout (7200 seconds), and official
   pytest dependency list plus task additions. At this pin the default progression
@@ -322,7 +330,7 @@ dispatch prepares fresh images/readiness before either model-bearing arm. A
 successful dispatch alone establishes neither gold readiness nor a benchmark result.
 
 The hosted job has GitHub's 360-minute ceiling. This does **not** fit the
-worst-case twelve 7200-second checkpoint timeouts plus setup/evaluation. A slow
+worst-case paired 7200-second checkpoint timeouts plus setup/evaluation. A slow
 attempt may be cancelled with incomplete evidence; it must not be presented as a
 complete comparison or selectively retried. This minimal path retains native
 limits rather than silently shortening trajectories. If the real task approaches

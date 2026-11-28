@@ -31,13 +31,22 @@ class OfficialProtectedRuntimeTests(unittest.TestCase):
             cls.root, Path(os.environ['SCB_UPSTREAM_ROOT']), Path(os.environ['SCB_CARRY_BINARY']))
 
     def test_actual_official_gold_and_paired_native_checkpoint_lifecycle(self):
-        contract, prepared = self.contract, self.prepared
+        self.check_paired_native_checkpoint_lifecycle('official')
+
+    def test_actual_continuous_variant_keeps_gateway_session_and_checkpoint_ledger(self):
+        self.check_paired_native_checkpoint_lifecycle('continuous')
+
+    def check_paired_native_checkpoint_lifecycle(self, mode):
+        contract, prepared = copy.deepcopy(self.contract), self.prepared
+        contract['settings']['session_mode'] = mode
+        continuous = mode == 'continuous'
+        paired = self.root/('paired' if not continuous else 'continuous-paired')
         runtime.preflight(contract, prepared, verify_sources=False, require_readiness=False)
         readiness = runtime.prepare_readiness(contract, prepared)
         self.assertEqual(readiness['model_requests'], 0)
         run_plan = runtime.preflight(contract, prepared, verify_sources=False)
         from scripts.benchmark_budget import SpendingAuthority
-        budget_state = self.root/'synthetic-combined-budget.json'
+        budget_state = self.root/f'synthetic-{mode}-combined-budget.json'
         SpendingAuthority.create(budget_state, cap_usd='10', cloud_reserve_usd='0',
             cloud_bound={'evidence_kind': 'synthetic-fixture', 'rate_usd_per_hour': '0',
                          'maximum_seconds': 3600, 'cleanup_owner': 'owned-hosted-no-cloud-fixture'})
@@ -54,14 +63,14 @@ class OfficialProtectedRuntimeTests(unittest.TestCase):
         with fixture.FixtureNetwork(self.provider) as network, \
              patch.dict(os.environ, {'BENCHMARK_BUDGET_STATE': str(budget_state)}), \
              patch.object(runtime.swebench_smoke, 'publish_agent_artifacts', side_effect=publish_while_frozen):
-            report = comparison.dispatch(run_plan, contract, prepared, self.root/'paired', runtime.run_slot, budget_usd=10.0)
+            report = comparison.dispatch(run_plan, contract, prepared, paired, runtime.run_slot, budget_usd=10.0)
         self.assertTrue(any(frozen_copies), 'no actual agent freeze was exercised')
         authority = json.loads(budget_state.read_text())
         self.assertIsNone(authority['active'])
         self.assertEqual([lease['identity'] for lease in authority['history']],
                          [slot['namespace'] for slot in run_plan['slots']])
-        (self.root/'provider-synthetic.log').write_text(network.provider_log)
-        rows = [json.loads(line) for line in (self.root/'paired'/'records.jsonl').read_text().splitlines()]
+        (self.root/('provider-synthetic-continuous.log' if continuous else 'provider-synthetic.log')).write_text(network.provider_log)
+        rows = [json.loads(line) for line in (paired/'records.jsonl').read_text().splitlines()]
         self.assertEqual(len(rows), run_plan['expected_records'])
         self.assertTrue(report['comparison_valid'], json.dumps(rows, indent=2))
         self.assertTrue(report['cost_comparison_complete'], json.dumps(report, indent=2))
@@ -70,14 +79,14 @@ class OfficialProtectedRuntimeTests(unittest.TestCase):
         self.assertEqual(report['performance_qualifier'], 'rewrite-unproven')
         sessions = []
         for slot in run_plan['slots']:
-            directory = self.root/'paired'/slot['namespace']
+            directory = paired/slot['namespace']
             official = directory/'official'
             final_snapshot = next((official/'checkpoint_2').rglob('synthetic-lifecycle.jsonl'))
             lifecycle = [json.loads(line) for line in final_snapshot.read_text().splitlines()]
             self.assertEqual([entry['checkpoint'] for entry in lifecycle], [1, 1, 2])
-            self.assertEqual([entry['resume'] for entry in lifecycle], [False, True, False])
+            self.assertEqual([entry['resume'] for entry in lifecycle], [False, True, continuous])
             self.assertEqual(lifecycle[0]['conversation'], lifecycle[1]['conversation'])
-            self.assertNotEqual(lifecycle[1]['conversation'], lifecycle[2]['conversation'])
+            self.assertEqual(lifecycle[1]['conversation'] == lifecycle[2]['conversation'], continuous)
             self.assertEqual(len({entry['pid'] for entry in lifecycle}), 3)
             self.assertEqual(len({entry['home'] for entry in lifecycle}), 1)
             sessions.append(lifecycle[0]['conversation'])
@@ -86,11 +95,16 @@ class OfficialProtectedRuntimeTests(unittest.TestCase):
             self.assertEqual(arm['native']['primary']['requests'], 3)
             self.assertEqual(arm['native']['primary']['completed_requests'], 3)
             self.assertGreater(arm['estimated_api_usd'], 0)
-            self.assertTrue(all(row['quality'] for row in rows if row['arm'] == slot['name']))
+            arm_rows = [row for row in rows if row['namespace'] == slot['namespace']]
+            self.assertTrue(all(row['quality'] for row in arm_rows))
+            self.assertEqual([sum(e['event'] == 'completed' and e['actor'] == 'primary' for e in row['events'])
+                              for row in arm_rows], [2, 1])
+            if continuous:
+                self.assertEqual([row['codex_thread_id'] for row in arm_rows], [sessions[-1]] * 2)
             gateway_log = (directory/'trusted-network'/'gateway-events.log').read_text()
             boundaries = [json.loads(line.split(' ', 1)[1])['session_id'] for line in gateway_log.splitlines()
                           if line.startswith('BENCHMARK_CONVERSATION ')]
-            self.assertEqual(len(set(boundaries)), 2 if slot['name'] == 'compact' else 0)
+            self.assertEqual(len(set(boundaries)), (1 if continuous else 2) if slot['name'] == 'compact' else 0)
         self.assertNotEqual(*sessions)
         leftovers = subprocess.check_output(['docker', 'ps', '-aq', '--filter', 'name=carry-scb-'], text=True)
         self.assertEqual(leftovers.strip(), '')
