@@ -46,7 +46,9 @@ class OfficialProtectedRuntimeTests(unittest.TestCase):
         self.assertEqual(readiness['model_requests'], 0)
         run_plan = runtime.preflight(contract, prepared, verify_sources=False)
         from scripts.benchmark_budget import SpendingAuthority
-        budget_state = self.root/f'synthetic-{mode}-combined-budget.json'
+        # The separate SWE fixture continues the official SCB fixture's lease journal.
+        budget_state = self.root/('synthetic-continuous-combined-budget.json' if continuous
+                                  else 'synthetic-combined-budget.json')
         SpendingAuthority.create(budget_state, cap_usd='10', cloud_reserve_usd='0',
             cloud_bound={'evidence_kind': 'synthetic-fixture', 'rate_usd_per_hour': '0',
                          'maximum_seconds': 3600, 'cleanup_owner': 'owned-hosted-no-cloud-fixture'})
