@@ -243,6 +243,61 @@ fn receipt_prediction_uses_measured_prefix_and_preserves_output_reservation() {
 }
 
 #[test]
+fn planner_forecasts_receipted_output_without_shrinking_capacity_reserve() {
+    let (config, mut session, mut main) = fixture(Rates {
+        input: 7.0,
+        cached: 0.7,
+        write: 9.0,
+        output: 21.0,
+    });
+    main["max_output_tokens"] = json!(128_000);
+    let (_, cold) = plan(&config, &session, &main);
+    let wire = primary_wire_body(&config, &main);
+    let mut evidence = crate::proxy_savings::RequestEvidence::default();
+    let mut foreign = wire.clone();
+    foreign["model"] = json!("gpt-6-luna");
+    for (request, output) in [(&wire, 4_472), (&wire, 309), (&foreign, 6_000)] {
+        evidence.primary_resolved(
+            request,
+            &json!({"status":"completed","output":[],"usage":{
+                "input_tokens":20_000,"output_tokens":output,
+                "input_tokens_details":{"cached_tokens":0}
+            }}),
+            &config.upstream_url,
+            now(),
+            true,
+            None,
+        );
+    }
+    session.request_evidence = Some(evidence);
+    let restored: Session = serde_json::from_value(serde_json::to_value(session).unwrap()).unwrap();
+    let (_, warm) = plan(&config, &restored, &main);
+    assert_eq!(cold["primary_output_forecast_tokens"], 128_000);
+    assert_eq!(warm["primary_output_forecast_tokens"], 4_472);
+    assert_eq!(warm["primary_output_reserve_tokens"], 128_000);
+    assert_eq!(
+        cold["primary_required_tokens"],
+        warm["primary_required_tokens"]
+    );
+    for branch in ["primary_keep", "primary_compact"] {
+        let cost = |report: &Value| {
+            report["candidates"][0]["selection_joint"][branch]
+                .as_f64()
+                .unwrap()
+        };
+        let output_delta = (128_000.0 - 4_472.0) * 21.0 * 3.0 / 1e6;
+        assert!((cost(&cold) - cost(&warm) - output_delta).abs() < 1e-10);
+    }
+
+    let mut rebased = restored;
+    rebased.request_evidence.as_mut().unwrap().reset_epoch();
+    assert_eq!(
+        plan(&config, &rebased, &main).1["primary_output_forecast_tokens"],
+        128_000
+    );
+}
+
+#[test]
 fn frozen_unknown_prices_do_not_fall_back_to_the_known_slug() {
     let (mut config, mut session, main) = fixture(Rates {
         input: 7.0,
