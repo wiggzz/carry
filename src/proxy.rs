@@ -3164,20 +3164,41 @@ fn review_body_with_input(config: &ProxyCli, session: &Session, input: Vec<Value
     });
     if classifier_cache_enabled(config).unwrap_or(false) {
         body["prompt_cache_options"] = json!({"mode":"explicit"});
-        // One actual current boundary, never a second reviewer cache registry.
-        let input = body["input"].as_array_mut().unwrap();
         // Mutable memory/ledger state follows the last stable annotation.
-        // Never mark that state merely because it is next-to-last in input.
-        let boundary = input
+        let boundary = body["input"]
+            .as_array()
+            .unwrap()
             .iter()
             .rposition(|item| item["role"] == "user")
             .unwrap_or(0);
-        if let Some(last) = input.get_mut(boundary)
-            && let Some(block) = last["content"]
-                .as_array_mut()
-                .and_then(|blocks| blocks.last_mut())
-        {
-            block["prompt_cache_breakpoint"] = json!({"mode":"explicit"});
+        // Explicit-only lookup needs the previous endpoint on this request.
+        // Reuse scoped observations for placement, not for monetary credit.
+        let at = now();
+        let resolved = config.model_resolution.as_ref().map(|p| &p.reviewer);
+        let mut prior = session
+            .upstream_cache
+            .iter()
+            .rev()
+            .filter_map(|e| {
+                let index = e.input_len.checked_sub(1)?;
+                (index < boundary
+                    && e.recent_write_hint(at)
+                    && body["input"][index]["role"] == "user"
+                    && e.matches(&body, resolved, &config.reviewer_cache_auth, at))
+                .then_some(index)
+            })
+            .take(2)
+            .collect::<Vec<_>>();
+        prior.push(boundary);
+        let input = body["input"].as_array_mut().unwrap();
+        for index in prior {
+            if let Some(item) = input.get_mut(index)
+                && let Some(block) = item["content"]
+                    .as_array_mut()
+                    .and_then(|blocks| blocks.last_mut())
+            {
+                block["prompt_cache_breakpoint"] = json!({"mode":"explicit"});
+            }
         }
     }
     if config.codex_login && config.classifier_url.is_none() {
