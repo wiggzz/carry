@@ -713,6 +713,19 @@ def run_slot(contract, slot, prepared, output):
             row['quality'] = json.loads(quality.read_text())
         if item.get('pi_session_error'):
             row['error'] = 'could not verify Pi session continuity'
+        if harness == 'pi' and checkpoint in times and not row['error']:
+            # The pinned runner grades snapshots independently of inference.
+            # Consume its own outcome, not the process exit or existence of a grade.
+            try:
+                inference = json.loads((directory/'inference_result.json').read_text())
+            except (OSError, ValueError):
+                inference = None
+            failed = inference.get('had_error') if isinstance(inference, dict) else None
+            if failed is True:
+                row.update(status='agent-failed', official_resolved=row['resolved'],
+                           resolved=False, pi_inference_failed=True)
+            elif failed is not False and row['status'] == 'evaluated':
+                row['error'] = 'could not verify the Pi invocation outcome'
         if row['error']:
             row.update(status='infrastructure-error', official_resolved=row['resolved'], resolved=None)
         rows.append(row)
