@@ -301,6 +301,109 @@ fn planner_forecasts_receipted_output_without_shrinking_capacity_reserve() {
 }
 
 #[test]
+fn output_forecast_changes_payback_with_a_receipted_warm_keep_path() {
+    let rates = Rates {
+        input: 7.0,
+        cached: 0.7,
+        write: 9.0,
+        output: 21.0,
+    };
+    let (mut config, mut session, mut body) = fixture(rates);
+    config.payoff_requests = 1;
+    config.min_payback_percent = 0;
+    config.upstream_url = "https://api.openai.com/v1/responses".into();
+    body["max_output_tokens"] = json!(128_000);
+    let wire = primary_wire_body(&config, &body);
+    let mut compact = body.clone();
+    let removed = HashSet::from([session.groups()[1].id]);
+    compact["input"] = json!(session.render_projection(&removed));
+    let compact = primary_wire_body(&config, &compact);
+    let keep_tokens = estimate(&wire) as u64;
+    let compact_tokens = estimate(&compact) as u64;
+    assert!(keep_tokens > compact_tokens && compact_tokens > 1024);
+
+    let pair = session.model_resolution.as_mut().unwrap();
+    pair.primary.route = Route::new(&config.upstream_url, false);
+    pair.primary.cache = carry::models::model_spec("gpt-6-sol").unwrap().cache;
+    pair.primary.cheap_input_boundary = Some(((keep_tokens + compact_tokens) / 2) as u32);
+    pair.primary.long_input_multiplier = Some(1.0);
+    pair.primary.long_output_multiplier = Some(1.05);
+    pair.primary = pair.primary.clone().with_scenario_cache_policy();
+    config.model_resolution = session.model_resolution.clone();
+    let resolved = config.model_resolution.as_ref().map(|p| &p.primary);
+    let at = now();
+    let usage = json!({"input_tokens":keep_tokens,"output_tokens":4_472,
+        "input_tokens_details":{"cached_tokens":0,"cache_write_tokens":keep_tokens}});
+    session
+        .primary_input
+        .observe(&wire, &usage, &config.upstream_url, resolved, at);
+    assert!(crate::proxy_cache::observe(
+        &mut session.upstream_cache,
+        &wire,
+        &usage,
+        resolved,
+        &config.primary_cache_auth,
+        crate::proxy_cache::ObservationTime::during(at, at),
+    ));
+    assert!(
+        session.upstream_cache[0]
+            .reusable_at(&wire, resolved, &config.primary_cache_auth, at)
+            .is_some()
+    );
+    assert!(
+        session.upstream_cache[0]
+            .reusable_at(&compact, resolved, &config.primary_cache_auth, at)
+            .is_none()
+    );
+
+    let conservative = plan(&config, &session, &body);
+    let mut evidence = crate::proxy_savings::RequestEvidence::default();
+    evidence.primary_resolved(
+        &wire,
+        &json!({"status":"completed","output":[],"usage":usage}),
+        &config.upstream_url,
+        at,
+        true,
+        resolved,
+    );
+    session.request_evidence = Some(evidence);
+    let measured = plan(&config, &session, &body);
+
+    for ((selection, report), output, accepts) in
+        [(conservative, 128_000, true), (measured, 4_472, false)]
+    {
+        let candidate = &report["candidates"][0];
+        let joint = &candidate["selection_joint"];
+        assert_eq!(report["primary_estimated_tokens"], keep_tokens);
+        let projected = candidate["primary_retained_estimated_tokens"]
+            .as_u64()
+            .unwrap();
+        assert!(projected > 1024 && projected <= (keep_tokens + compact_tokens) / 2);
+        assert_eq!(report["primary_output_forecast_tokens"], output);
+        assert_eq!(report["primary_output_reserve_tokens"], 128_000);
+        let capacity = keep_tokens as f64
+            * (1.0 + f64::from(config.context_margin_percent) / 100.0)
+            + 128_000.0;
+        assert_eq!(report["primary_required_tokens"], capacity);
+        assert_eq!(report["forced"], false);
+        assert_eq!(candidate["feasible"], true);
+        let keep_usd =
+            (keep_tokens as f64 * rates.cached + output as f64 * rates.output * 1.05) / 1e6;
+        let compact_usd = (projected as f64 * rates.input + output as f64 * rates.output) / 1e6;
+        assert!(
+            (joint["primary_keep"].as_f64().unwrap() - keep_usd).abs() < 1e-10,
+            "{report}"
+        );
+        assert!(
+            (joint["primary_compact"].as_f64().unwrap() - compact_usd).abs() < 1e-10,
+            "{report}"
+        );
+        assert_eq!(joint["accepted"], accepts, "{report}");
+        assert_eq!(selection.is_some(), accepts, "{report}");
+    }
+}
+
+#[test]
 fn frozen_unknown_prices_do_not_fall_back_to_the_known_slug() {
     let (mut config, mut session, main) = fixture(Rates {
         input: 7.0,
