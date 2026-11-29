@@ -270,7 +270,10 @@ fn planner_forecasts_receipted_output_without_shrinking_capacity_reserve() {
         );
     }
     session.request_evidence = Some(evidence);
-    let restored: Session = serde_json::from_value(serde_json::to_value(session).unwrap()).unwrap();
+    let advice = semantic::Record::capture(&session);
+    let mut restored: Session =
+        serde_json::from_value(serde_json::to_value(session).unwrap()).unwrap();
+    advice.apply(&mut restored);
     let (_, warm) = plan(&config, &restored, &main);
     assert_eq!(cold["primary_output_forecast_tokens"], 128_000);
     assert_eq!(warm["primary_output_forecast_tokens"], 4_472);
