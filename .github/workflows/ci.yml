@@ -551,7 +551,9 @@ jobs:
             ${{ runner.temp }}/scb-protected-synthetic/late-reviewer
             ${{ runner.temp }}/scb-protected-synthetic/late-reviewer-final
             ${{ runner.temp }}/scb-protected-synthetic/paired
+            ${{ runner.temp }}/scb-protected-synthetic/continuous-paired
             ${{ runner.temp }}/scb-protected-synthetic/provider-synthetic.log
+            ${{ runner.temp }}/scb-protected-synthetic/provider-synthetic-continuous.log
             ${{ runner.temp }}/scb-protected-synthetic/swe-native
           if-no-files-found: warn
           retention-days: 7
@@ -637,6 +639,12 @@ jobs:
           CARRY_HOSTED_TOOL_FIXTURE_CODEX="$RUNNER_TEMP/proxy-clients/node_modules/.bin/codex" \
           CARRY_HOSTED_TOOL_FIXTURE_OUTPUT="$RUNNER_TEMP/proxy-codex-hosted-tool-fixture" \
             python3 -B -m unittest -v scripts.test_codex_hosted_tools
+
+      - name: Pinned Pi SCB checkpoint resume over HTTP Responses
+        run: |
+          test -x "$RUNNER_TEMP/proxy-clients/node_modules/.bin/pi"
+          SCB_PI_BINARY="$RUNNER_TEMP/proxy-clients/node_modules/.bin/pi" \
+            python3 -B -m unittest -v scripts.test_slopcodebench_pi
 
       - name: Preserve credential-free Codex hosted-tool fixture evidence
         if: always()

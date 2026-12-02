@@ -1,4 +1,4 @@
-name: Official SCB paired Codex (manual)
+name: Paired SCB with official grading (manual)
 
 on:
   workflow_dispatch:
@@ -14,7 +14,7 @@ on:
         required: true
         default: '1'
       execute_paid:
-        description: 'Run BOTH frozen Luna arms after official gold readiness (model spend)'
+        description: 'Run both arms specified by the frozen selection after gold readiness (model spend)'
         type: boolean
         required: true
         default: false
@@ -188,7 +188,7 @@ jobs:
     if: ${{ inputs.execute_paid }}
     runs-on: ubuntu-latest
     environment: swe-bench
-    # Hosted ceiling per shard; paired shards keep each job well under 6h.
+    # One pair per shard reduces wall time; a long trajectory can still hit the hosted ceiling.
     timeout-minutes: 360
     strategy:
       fail-fast: false

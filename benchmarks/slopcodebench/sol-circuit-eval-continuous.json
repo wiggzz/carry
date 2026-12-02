@@ -1,0 +1,23 @@
+{
+  "phase": "Continuous-session pilot using pinned official checkpoint order and scoring, not stock SCB",
+  "selection_rationale": "Longest checkpoint sequence among the six prequalified problems (eight); selected before this pilot without treatment outcomes. Checkpoint count is a proxy, not measured model context length.",
+  "runner_commit": "af5a9cbc311605b5cceb80200ca9832bdff2d7b1",
+  "problems_commit": "9cd9ca3a51c3d3e2a99d2488a25baf73a2204451",
+  "problem_tree_sha": "0b779bb21c34324446c332925425409bf501c271",
+  "problem": "circuit_eval",
+  "checkpoints": [
+    "checkpoint_1",
+    "checkpoint_2",
+    "checkpoint_3",
+    "checkpoint_4",
+    "checkpoint_5",
+    "checkpoint_6",
+    "checkpoint_7",
+    "checkpoint_8"
+  ],
+  "session_mode": "continuous",
+  "primary_model": "gpt-6.2-sol",
+  "primary_reasoning": "medium",
+  "reviewer_model": "gpt-6-luna",
+  "reviewer_reasoning": "low"
+}

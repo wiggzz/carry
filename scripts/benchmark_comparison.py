@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Frozen Codex direct/Carry paired plans and native-receipt reports; no dispatch."""
+"""Frozen direct/Carry paired plans and native-receipt reports; no dispatch."""
 import argparse
 import hashlib
 import json
@@ -51,14 +51,17 @@ def validate_contract(value):
             raise ValueError(f'{key} must be an immutable full commit')
     validate_selection(value['selection'], value['repetitions'], value['benchmark'])
     settings = value['settings']
-    for key in ('codex_sha256', 'prompt_sha256'):
-        if not re.fullmatch('[0-9a-f]{64}', settings[key]):
+    harness = settings.get('harness', 'codex')
+    if harness != 'codex' and (harness != 'pi' or value['benchmark'] != 'slopcodebench'):
+        raise ValueError('unsupported benchmark harness')
+    for key in (f'{harness}_sha256', 'prompt_sha256'):
+        if not re.fullmatch('[0-9a-f]{64}', settings.get(key, '')):
             raise ValueError(f'{key} must be SHA256')
     for key in ('environment_digest', 'harness_digest', 'gateway_digest', 'carry_digest'):
         if not re.fullmatch('sha256:[0-9a-f]{64}', settings[key]):
             raise ValueError(f'{key} must be an immutable OCI digest')
-    for key in ('codex_version', 'model', 'reasoning'):
-        if not isinstance(settings[key], str) or not settings[key].strip():
+    for key in (f'{harness}_version', 'model', 'reasoning'):
+        if not isinstance(settings.get(key), str) or not settings[key].strip():
             raise ValueError(f'{key} must be explicit')
     if settings['auth_mode'] != 'api-key':
         raise ValueError('this protected comparison contract supports API-key auth only')
@@ -70,7 +73,7 @@ def validate_contract(value):
     proxy = value.get('proxy', {})
     if set(proxy) - set(validate_config({})) or 'CARRY_PROXY_MODE' in proxy:
         raise ValueError('proxy settings cannot change paired treatment ownership')
-    validate_config({**proxy, 'CARRY_PROXY_MODE': 'compact', 'BENCHMARK_HARNESS': 'codex'})
+    validate_config({**proxy, 'CARRY_PROXY_MODE': 'compact', 'BENCHMARK_HARNESS': harness})
     return value
 
 
@@ -218,6 +221,7 @@ def summarize_arm(selected):
     report = {'denominator': len(selected),
               'resolved': sum(row['resolved'] is True for row in selected),
               'unknown_scores': sum(row['resolved'] is None for row in selected),
+              'failed_pi_invocations': sum(row.get('pi_inference_failed') is True for row in selected),
               'infrastructure_errors': sum(counts[k] for k in ('infrastructure-error', 'evaluation-error', 'not-run')),
               'terminal_statuses': dict(counts), 'native': native,
               'estimated_api_usd': native['estimated_total_cost_usd'] if complete else None,
@@ -244,6 +248,8 @@ def summarize(plan, records):
     expected, rows = validate_records(plan, records)
     arms = {arm['name']: summarize_arm([rows[key] for key, slot in expected.items()
                                       if slot['name'] == arm['name']]) for arm in plan['arms']}
+    invalid = any(a['infrastructure_errors'] or a['unknown_scores'] for a in arms.values())
+    incomplete_pi = any(a['failed_pi_invocations'] for a in arms.values())
     paired = Counter()
     checkpoints = []
     attempts = []
@@ -291,12 +297,14 @@ def summarize(plan, records):
                      for name in ('direct', 'compact')}})
     return {'schema_version': 1, 'contract_sha256': plan['contract_sha256'],
             'performance_qualifier': (
-                'invalid-infrastructure-or-unknown-score' if any(a['infrastructure_errors'] or a['unknown_scores'] for a in arms.values())
+                'invalid-infrastructure-or-unknown-score' if invalid
+                else 'incomplete-pi-invocation' if incomplete_pi
                 else 'quality-confounded' if paired['direct_only_resolved'] or paired['compact_only_resolved']
                 else 'rewrite-unproven' if not arms['compact']['committed_rewrites']
                 else 'matched-official-outcomes-with-observed-rewrite'),
             'timing_basis': 'summed-checkpoint-intervals-not-cohort-wall',
             'benchmark': plan['benchmark'], 'evidence_kind': plan['evidence_kind'],
+            **({'lifecycle': plan['lifecycle']} if 'lifecycle' in plan else {}),
             'expected_records': len(expected),
             'cost_basis': 'modeled-standard-api-usd-not-invoice',
             'infrastructure_cost_included': False, 'arms': arms, 'paired': dict(paired),
@@ -304,8 +312,7 @@ def summarize(plan, records):
             'problem_attempts': attempts, 'per_problem': per_problem,
             'repetition_unit': 'whole-problem-arm',
             'spread_qualifier': 'descriptive-only; three repetitions give coarse spread, not precise uncertainty',
-            'comparison_valid': all(not a['infrastructure_errors'] and not a['unknown_scores']
-                                    for a in arms.values()),
+            'comparison_valid': not (invalid or incomplete_pi),
             'cost_comparison_complete': all(a['estimated_api_usd'] is not None for a in arms.values()),
             'rewrite_efficacy_observed': bool(arms['compact']['committed_rewrites'])}
 
