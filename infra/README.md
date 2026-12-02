@@ -114,6 +114,48 @@ checks: `ManagedBy=carry-swebench`, `Project=carry-swebench`,
 correlates one manual workflow run for narrow recovery; exact instance-ID cleanup
 remains the normal path.
 
+## ECR Public image retention
+
+ECR Public has no native lifecycle policies. **SWE-bench image retention**
+previews the `carry-swebench-tasks` repository weekly and on demand. It proposes
+only Carry-tagged digests pushed more than 30 days ago. Any unrecognized alias
+or lack of tags protects the digest. An old catalog's task pairs and an old
+manifest index's children stay protected until a later pass sees the parent gone.
+
+After reviewing and applying Terraform:
+
+1. Create a `swe-bench-image-prune` GitHub Environment restricted to `main`
+   with a required reviewer. Set its `SWEBENCH_RETENTION_APPLY_ROLE_ARN` secret
+   to the `apply` entry of `terraform -chdir=infra output -json task_image_retention_role_arns`.
+   Set its `BENCHMARK_AWS_REGION` variable to the Terraform worker region (the
+   same value in the `swe-bench` Environment).
+2. Set repo variable `SWEBENCH_RETENTION_REPOSITORY` to the Terraform output
+   `task_image_repository_uri`, and `SWEBENCH_RETAIN_CATALOGS` to the space-separated
+   `sha256:…` digests of the current catalog, a rollback catalog, and every
+   other catalog still needed (including older-run reruns). Update the pins
+   before promoting a new catalog. These digests are the same ones supplied
+   via `catalog_digest` when dispatching SWE-bench. Preserve externally
+   consumed catalog digests here too. Untagged catalogs and their task pairs
+   are retained when recognized by the catalog image configuration.
+3. Set repo secret `SWEBENCH_RETENTION_PREVIEW_ROLE_ARN` to the `preview`
+   entry of the same role output and repo variable
+   `SWEBENCH_RETENTION_PREVIEW_ENABLED=true` to enable previews.
+4. Run the workflow without `approved_plan`. Review the `delete` list in the
+   `swebench-image-retention-plan` artifact. To apply it, disable **Run
+   SWE-bench** in GitHub Actions and let its runs and EC2 workers finish.
+   Do not publish directly to the repository or start external catalog users
+   during this window. Dispatch the retention workflow with the reviewed
+   preview's plan SHA-256 and approve the Environment gate. The job checks the
+   workflow is disabled with no outstanding runs or workers and recomputes
+   the plan against live ECR before deleting. A changed plan needs a new
+   review. Re-enable **Run SWE-bench** after the job ends. If deletion fails,
+   review a fresh preview before retrying.
+
+The preview role cannot delete. Deletion removes **all** tags of a selected
+image digest and is never scheduled. Neither job receives model secrets or
+starts a benchmark. AWS can reuse layers across digests, so the count of
+removed digests is not a measure of billed storage reduction.
+
 ## Runtime contract for the later workflow
 
 The protected dispatch job assumes `github_dispatch_role_arn` with GitHub OIDC,

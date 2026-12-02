@@ -214,6 +214,7 @@ jobs:
           scripts/test_swebench_benchmark.py
           scripts/test_swebench_live_runner.py
           scripts/test_swebench_smoke.py
+          scripts/test_swebench_image_retention.py
           scripts/test_swebench_preparation_compat.py
           scripts/test_probe_matplotlib_solver.py
           scripts/test_probe_matplotlib_preparation.py
