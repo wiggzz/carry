@@ -418,6 +418,22 @@ pub(crate) struct SuccessWindow<'a> {
 }
 
 impl RequestEvidence {
+    /// Forecast from settled primary usage in the retained lineage, not the
+    /// requested maximum or any extra I/O over the numeric archive.
+    pub(crate) fn recent_primary_output_peak(&self, model: &str) -> Option<u64> {
+        self.observations
+            .iter()
+            .rev()
+            .take_while(|event| !matches!(event, Observation::Boundary | Observation::Gap { .. }))
+            .filter_map(|event| match event {
+                Observation::Primary { facts, .. } if facts.model == model => {
+                    facts.native.as_ref().map(|usage| usage.output_tokens)
+                }
+                _ => None,
+            })
+            .max()
+    }
+
     /// Called only after restoring the authoritative Session/index owner. No
     /// paid ledger or replay observations are changed by this one-time import.
     pub(crate) fn bind_success_prefix(

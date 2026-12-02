@@ -1,6 +1,31 @@
 //! Request-time economics: prior dispatches are reauthorized alternatives only.
 use super::*;
 
+fn forecast_output_tokens(request_limit: Option<u64>, observed_peak: Option<u64>) -> u64 {
+    match observed_peak {
+        Some(peak) => peak.min(request_limit.unwrap_or(u64::MAX)),
+        None => request_limit.unwrap_or(0),
+    }
+}
+
+#[cfg(test)]
+mod output_forecast_tests {
+    use super::forecast_output_tokens;
+
+    #[test]
+    fn prices_observed_output_within_the_request_limit() {
+        assert_eq!(forecast_output_tokens(Some(128_000), Some(4_472)), 4_472);
+        assert_eq!(forecast_output_tokens(Some(1_000), Some(4_472)), 1_000);
+        assert_eq!(forecast_output_tokens(None, Some(4_472)), 4_472);
+    }
+
+    #[test]
+    fn preserves_the_cold_start_fallback() {
+        assert_eq!(forecast_output_tokens(Some(128_000), None), 128_000);
+        assert_eq!(forecast_output_tokens(None, None), 0);
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct Projection {
     pub omitted: HashSet<u64>,
@@ -23,6 +48,15 @@ pub(super) fn plan(
     // One decision, one eligibility instant: candidate enumeration, both lanes
     // of every comparison and the report cannot straddle different deadlines.
     let at = now();
+    let observed_peak = body["model"].as_str().and_then(|model| {
+        session
+            .request_evidence
+            .as_ref()
+            .and_then(|evidence| evidence.recent_primary_output_peak(model))
+    });
+    // Cost forecast only. Context fit still reserves the full request limit.
+    let output_forecast = forecast_output_tokens(body["max_output_tokens"].as_u64(), observed_peak);
+    let horizon_output = output_forecast as f64 * config.payoff_requests as f64;
     let canonical = Projection::canonical(session);
     let groups = session.groups();
     let eligible = groups
@@ -242,8 +276,6 @@ pub(super) fn plan(
         let shadow = review_cost(review.as_ref())
             .zip(review_cost(compact_review.as_ref()))
             .map(|(keep, compact)| ViewCosts { keep, compact });
-        let output =
-            body["max_output_tokens"].as_u64().unwrap_or(0) as f64 * config.payoff_requests as f64;
         let primary = primary.and_then(|cost| {
             primary_rates(
                 config,
@@ -256,8 +288,8 @@ pub(super) fn plan(
                 compact_input?.tokens as f64,
             ))
             .map(|(keep, drop)| ViewCosts {
-                keep: cost.keep + output * keep.output,
-                compact: cost.compact + output * drop.output,
+                keep: cost.keep + horizon_output * keep.output,
+                compact: cost.compact + horizon_output * drop.output,
             })
         });
         let joint = primary
@@ -294,6 +326,7 @@ pub(super) fn plan(
         "primary_required_tokens":baseline_required,"primary_receipt_prediction_tokens":prediction,
         "primary_input_basis":baseline_input.map(|input|input.basis),"primary_admission":"provider_enforced",
         "context_margin_percent":config.context_margin_percent,
+        "primary_output_forecast_tokens":output_forecast,
         "primary_output_reserve_tokens":primary_output_reserve(config,&retained),
         "primary_output_reserve_basis":if retained["max_output_tokens"].as_u64().is_some() {"request_max_output_tokens"} else {"configured_capacity_reserve"},
         "reviewer_estimated_tokens":review.as_ref().and_then(|review|session.reviewer_input.known_estimate(review,

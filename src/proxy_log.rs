@@ -590,6 +590,7 @@ pub(super) fn planned(service: &Service, id: &str, request_id: &str, report: &Va
         "primary_fits",
         "reviewer_fits",
         "primary_estimated_tokens",
+        "primary_output_forecast_tokens",
         "primary_input_basis",
         "primary_admission",
         "reviewer_estimated_tokens",
