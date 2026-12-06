@@ -33,6 +33,13 @@ def digest(value):
     return value
 
 
+def catalog_image_digest(reference, repository):
+    prefix = repository + "@"
+    if not isinstance(reference, str) or not reference.startswith(prefix):
+        raise ValueError("catalog image must pin this repository by digest")
+    return digest(reference.removeprefix(prefix))
+
+
 def catalog_images(payload, repository):
     if (payload.get("schema") != "carry.swebench-task-catalog.v1"
             or payload.get("repository") != repository):
@@ -42,10 +49,7 @@ def catalog_images(payload, repository):
         raise ValueError("task catalog must contain tasks")
     for task in tasks.values():
         for key in ("agent_digest", "evaluator_digest"):
-            reference = task[key]
-            if not isinstance(reference, str) or not reference.startswith(repository + "@"):
-                raise ValueError("catalog image must pin this repository by digest")
-            yield digest(reference.removeprefix(repository + "@"))
+            yield catalog_image_digest(task[key], repository)
 
 
 def plan(repository, account, inventory, pins, load_catalog, load_index, load_config, *, now):
@@ -89,9 +93,15 @@ def plan(repository, account, inventory, pins, load_catalog, load_index, load_co
                 catalogs.add(key)
     referenced = set(pins)
     for key in sorted(catalogs):
+        payload = load_catalog(key)
+        if payload.get("schema") == "carry.slop-task-catalog.v1":
+            # SlopCodeBench uses the same publisher/tag family, but is outside
+            # SWE-bench retention. Keep its catalog and its pinned image.
+            referenced.update((key, catalog_image_digest(payload.get("image"), repository)))
+            continue
         # Even catalogs expiring in this pass protect their images until the
         # next inventory proves the catalog is gone.
-        referenced.update(catalog_images(load_catalog(key), repository))
+        referenced.update(catalog_images(payload, repository))
     for key, image in sorted(indexed.items()):
         if image["media_type"] in INDEX_TYPES:
             index = load_index(key)
