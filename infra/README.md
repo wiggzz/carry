@@ -119,8 +119,10 @@ remains the normal path.
 ECR Public has no native lifecycle policies. **SWE-bench image retention**
 previews the `carry-swebench-tasks` repository weekly and on demand. It proposes
 only Carry-tagged digests pushed more than 30 days ago. Any unrecognized alias
-or lack of tags protects the digest. An old catalog's task pairs and an old
-manifest index's children stay protected until a later pass sees the parent gone.
+or lack of tags protects the digest. A SlopCodeBench catalog and its pinned
+image are not SWE-bench cleanup candidates, even when they share the repository.
+An old SWE-bench catalog's task pairs and an old manifest index's children stay
+protected until a later pass sees the parent gone.
 
 After reviewing and applying Terraform:
 

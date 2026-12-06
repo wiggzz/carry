@@ -88,6 +88,22 @@ class RetentionTest(unittest.TestCase):
         self.configs[OLD_CAT] = {"config": {"Cmd": ["/catalog.json"]}}
         self.assertEqual([item["digest"] for item in self.plan()["delete"]], [ORPHAN])
 
+    def test_shared_slop_catalog_and_its_image_are_not_swebench_deletion_candidates(self):
+        # SlopCodeBench publishes catalog-* images in this same ECR repo. Its
+        # immutable image link is in `image`, not a SWE-bench task pair.
+        self.catalogs[OLD_CAT] = {"schema": "carry.slop-task-catalog.v1", "image": f"{REPO}@{OLD_TASK}"}
+        self.assertEqual([item["digest"] for item in self.plan()["delete"]], [ORPHAN])
+
+    def test_unreadable_shared_catalogs_cannot_produce_a_cleanup_plan(self):
+        for payload in (
+            {"schema": "carry.unknown-task-catalog.v1", "image": f"{REPO}@{OLD_TASK}"},
+            {"schema": "carry.slop-task-catalog.v1", "image": f"{REPO}:latest"},
+            {"schema": "carry.slop-task-catalog.v1", "image": f"{REPO}@sha256:{'e' * 64}"},
+        ):
+            with self.subTest(payload=payload), self.assertRaises(ValueError):
+                self.catalogs[OLD_CAT] = payload
+                self.plan()
+
     def test_refuses_wrong_repository_and_missing_references(self):
         for payload in ({**self.catalogs[CAT], "repository": "elsewhere"}, catalog(AGENT, "sha256:" + "e" * 64)):
             with self.subTest(payload=payload):
