@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -168,9 +169,21 @@ class RetentionTest(unittest.TestCase):
         workers = False
         drift = False
         reads = 0
+        throttled = {"inspect": 1, "pull": 1}
+        registry_calls = []
+        registry_error = "unexpected status: 429 Too Many Requests"
 
         def run(args, **kwargs):
             nonlocal reads
+            operation = ("inspect" if args[:4] == ["docker", "buildx", "imagetools", "inspect"]
+                         else "pull" if args[:2] == ["docker", "pull"] else None)
+            if operation:
+                self.assertTrue(kwargs["check"])
+                self.assertEqual(kwargs.get("timeout"), 120 if operation == "inspect" else None)
+                registry_calls.append(operation)
+                if throttled[operation]:
+                    throttled[operation] -= 1
+                    raise subprocess.CalledProcessError(1, args, stderr=registry_error)
             result = {}
             if args[:3] == ["aws", "sts", "get-caller-identity"]:
                 result = {"Account": ACCOUNT}
@@ -205,8 +218,17 @@ class RetentionTest(unittest.TestCase):
                 self.assertIn(args[:2], (["docker", "create"], ["docker", "rm"]))
             return subprocess.CompletedProcess(args, 0, stdout=json.dumps(result))
 
-        with TemporaryDirectory() as directory, patch.object(subprocess, "run", side_effect=run), patch.dict(
-                "os.environ", {"GITHUB_REPOSITORY": "wiggzz/carry", "BENCHMARK_AWS_REGION": "us-west-2"}, clear=True):
+        clock = 0.0
+
+        def sleep(seconds):
+            nonlocal clock
+            clock += seconds
+
+        with (TemporaryDirectory() as directory, patch.object(subprocess, "run", side_effect=run),
+              patch.object(time, "monotonic", side_effect=lambda: clock),
+              patch.object(time, "sleep", side_effect=sleep) as wait,
+              patch.dict("os.environ", {"GITHUB_REPOSITORY": "wiggzz/carry", "BENCHMARK_AWS_REGION": "us-west-2"},
+                         clear=True)):
             path = Path(directory) / "plan.json"
             args = ["retention", "--repository", REPO, "--retain-catalogs", CAT, "--report", str(path)]
             with patch("sys.argv", args):
@@ -215,6 +237,8 @@ class RetentionTest(unittest.TestCase):
             self.assertEqual([item["digest"] for item in report["delete"]], [ORPHAN])
             self.assertNotIn("account", report)
             self.assertEqual(mutations, [])
+            self.assertEqual(registry_calls, ["inspect"] * 3 + ["pull"] * 2)
+            self.assertEqual([call.args[0] for call in wait.call_args_list], [5, 2, 2, 5])
             with patch("sys.argv", args + ["--approved-plan", report["plan_sha256"]]):
                 disabled = False
                 with self.assertRaisesRegex(RuntimeError, "disable Run SWE-bench"):
@@ -233,6 +257,26 @@ class RetentionTest(unittest.TestCase):
                     retention.main()
                 self.assertEqual(mutations, [])
                 drift = False
+                path.unlink()
+                for operation, failure, attempts in (
+                    ("inspect", registry_error, 5),
+                    ("inspect", "GET /v2/toomanyrequests/image: 403 Forbidden", 1),
+                    ("pull", "Error response from daemon: toomanyrequests: Rate exceeded", 5),
+                ):
+                    with self.subTest(failure=failure):
+                        registry_error = failure
+                        throttled[operation] = 10
+                        registry_calls.clear()
+                        wait.reset_mock()
+                        with self.assertRaises(subprocess.CalledProcessError):
+                            retention.main()
+                        self.assertEqual(registry_calls.count(operation), attempts)
+                        self.assertEqual([call.args[0] for call in wait.call_args_list],
+                                         ([2, 2] if operation == "pull" else [])
+                                         + ([5, 10, 20, 40] if attempts == 5 else []))
+                        self.assertEqual(mutations, [])
+                        self.assertFalse(path.exists())
+                        throttled[operation] = 0
                 retention.main()
                 self.assertEqual(mutations, [ORPHAN])
 

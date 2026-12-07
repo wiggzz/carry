@@ -8,7 +8,9 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
+import time
 
 from scripts.swebench_smoke import load_task_catalog_image
 
@@ -144,6 +146,36 @@ def json_command(args):
     return json.loads(subprocess.run(args, check=True, stdout=subprocess.PIPE, text=True, timeout=120).stdout)
 
 
+class RegistryReads:
+    def __init__(self):
+        self.next_read = 0.0
+
+    def run(self, args, **kwargs):
+        if args[:2] != ["docker", "pull"] and args[:4] != ["docker", "buildx", "imagetools", "inspect"]:
+            return subprocess.run(args, **kwargs)
+
+        # Anonymous ECR Public reads have a low quota. Pace Docker commands
+        # and retry only explicit throttling, never apply/delete operations.
+        for delay in (5, 10, 20, 40, None):
+            if (wait := self.next_read - time.monotonic()) > 0:
+                time.sleep(wait)
+            self.next_read = time.monotonic() + 2
+            try:
+                result = subprocess.run(args, **kwargs, stderr=subprocess.PIPE)
+            except subprocess.CalledProcessError as error:
+                if delay is None or not re.search(r"\b429 Too Many Requests\b|(?:^|\s)toomanyrequests:",
+                                                  error.stderr or "", re.IGNORECASE):
+                    if error.stderr:
+                        print(error.stderr.rstrip(), file=sys.stderr)
+                    raise
+                print(f"ECR Public throttled a registry read; retrying in {delay}s", flush=True)
+                self.next_read = time.monotonic() + delay
+            else:
+                if result.stderr:
+                    print(result.stderr, file=sys.stderr, end="")
+                return result
+
+
 class Ecr:
     def __init__(self, account, execute=json_command):
         self.options = ["--region", "us-east-1", "--output", "json", "--no-cli-pager",
@@ -210,13 +242,16 @@ def main():
     identity = json_command(["aws", "sts", "get-caller-identity", "--region", "us-east-1",
                              "--output", "json", "--no-cli-pager"])
     ecr = Ecr(identity["Account"])
+    registry = RegistryReads()
     with tempfile.TemporaryDirectory() as directory:
         def catalog(key):
             return load_task_catalog_image(reference=f"{args.repository}@{key}",
-                                           repository=args.repository, output=Path(directory), execute=subprocess.run)
+                                           repository=args.repository, output=Path(directory), execute=registry.run)
 
         def inspect(key, *options):
-            return json_command(["docker", "buildx", "imagetools", "inspect", *options, f"{args.repository}@{key}"])
+            result = registry.run(["docker", "buildx", "imagetools", "inspect", *options, f"{args.repository}@{key}"],
+                                  check=True, stdout=subprocess.PIPE, text=True, timeout=120)
+            return json.loads(result.stdout)
 
         inventory = ecr.inventory()
         report = plan(args.repository, identity["Account"], inventory, args.retain_catalogs.split(),
