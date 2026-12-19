@@ -6,15 +6,20 @@ import copy
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
 from unittest.mock import Mock, patch
 
+from scripts import slopcodebench as scb
 from scripts import slopcodebench_fixture as fixture
 from scripts import slopcodebench_runtime as runtime
 from scripts import benchmark_comparison as comparison
+
+SOURCE = Path(__file__).resolve().parents[1]
 
 
 @unittest.skipUnless(os.environ.get('CARRY_SCB_HOSTED_FIXTURE') == '1', 'disposable hosted Docker fixture only')
@@ -26,13 +31,24 @@ class OfficialProtectedRuntimeTests(unittest.TestCase):
             cls.root, Path(os.environ['SCB_UPSTREAM_ROOT']), Path(os.environ['SCB_CARRY_BINARY']))
 
     def test_actual_official_gold_and_paired_native_checkpoint_lifecycle(self):
-        contract, prepared = self.contract, self.prepared
+        self.check_paired_native_checkpoint_lifecycle('official')
+
+    def test_actual_continuous_variant_keeps_gateway_session_and_checkpoint_ledger(self):
+        self.check_paired_native_checkpoint_lifecycle('continuous')
+
+    def check_paired_native_checkpoint_lifecycle(self, mode):
+        contract, prepared = copy.deepcopy(self.contract), self.prepared
+        contract['settings']['session_mode'] = mode
+        continuous = mode == 'continuous'
+        paired = self.root/('paired' if not continuous else 'continuous-paired')
         runtime.preflight(contract, prepared, verify_sources=False, require_readiness=False)
         readiness = runtime.prepare_readiness(contract, prepared)
         self.assertEqual(readiness['model_requests'], 0)
         run_plan = runtime.preflight(contract, prepared, verify_sources=False)
         from scripts.benchmark_budget import SpendingAuthority
-        budget_state = self.root/'synthetic-combined-budget.json'
+        # The separate SWE fixture continues the official SCB fixture's lease journal.
+        budget_state = self.root/('synthetic-continuous-combined-budget.json' if continuous
+                                  else 'synthetic-combined-budget.json')
         SpendingAuthority.create(budget_state, cap_usd='10', cloud_reserve_usd='0',
             cloud_bound={'evidence_kind': 'synthetic-fixture', 'rate_usd_per_hour': '0',
                          'maximum_seconds': 3600, 'cleanup_owner': 'owned-hosted-no-cloud-fixture'})
@@ -49,14 +65,14 @@ class OfficialProtectedRuntimeTests(unittest.TestCase):
         with fixture.FixtureNetwork(self.provider) as network, \
              patch.dict(os.environ, {'BENCHMARK_BUDGET_STATE': str(budget_state)}), \
              patch.object(runtime.swebench_smoke, 'publish_agent_artifacts', side_effect=publish_while_frozen):
-            report = comparison.dispatch(run_plan, contract, prepared, self.root/'paired', runtime.run_slot, budget_usd=10.0)
+            report = comparison.dispatch(run_plan, contract, prepared, paired, runtime.run_slot, budget_usd=10.0)
         self.assertTrue(any(frozen_copies), 'no actual agent freeze was exercised')
         authority = json.loads(budget_state.read_text())
         self.assertIsNone(authority['active'])
         self.assertEqual([lease['identity'] for lease in authority['history']],
                          [slot['namespace'] for slot in run_plan['slots']])
-        (self.root/'provider-synthetic.log').write_text(network.provider_log)
-        rows = [json.loads(line) for line in (self.root/'paired'/'records.jsonl').read_text().splitlines()]
+        (self.root/('provider-synthetic-continuous.log' if continuous else 'provider-synthetic.log')).write_text(network.provider_log)
+        rows = [json.loads(line) for line in (paired/'records.jsonl').read_text().splitlines()]
         self.assertEqual(len(rows), run_plan['expected_records'])
         self.assertTrue(report['comparison_valid'], json.dumps(rows, indent=2))
         self.assertTrue(report['cost_comparison_complete'], json.dumps(report, indent=2))
@@ -65,14 +81,14 @@ class OfficialProtectedRuntimeTests(unittest.TestCase):
         self.assertEqual(report['performance_qualifier'], 'rewrite-unproven')
         sessions = []
         for slot in run_plan['slots']:
-            directory = self.root/'paired'/slot['namespace']
+            directory = paired/slot['namespace']
             official = directory/'official'
             final_snapshot = next((official/'checkpoint_2').rglob('synthetic-lifecycle.jsonl'))
             lifecycle = [json.loads(line) for line in final_snapshot.read_text().splitlines()]
             self.assertEqual([entry['checkpoint'] for entry in lifecycle], [1, 1, 2])
-            self.assertEqual([entry['resume'] for entry in lifecycle], [False, True, False])
+            self.assertEqual([entry['resume'] for entry in lifecycle], [False, True, continuous])
             self.assertEqual(lifecycle[0]['conversation'], lifecycle[1]['conversation'])
-            self.assertNotEqual(lifecycle[1]['conversation'], lifecycle[2]['conversation'])
+            self.assertEqual(lifecycle[1]['conversation'] == lifecycle[2]['conversation'], continuous)
             self.assertEqual(len({entry['pid'] for entry in lifecycle}), 3)
             self.assertEqual(len({entry['home'] for entry in lifecycle}), 1)
             sessions.append(lifecycle[0]['conversation'])
@@ -81,14 +97,21 @@ class OfficialProtectedRuntimeTests(unittest.TestCase):
             self.assertEqual(arm['native']['primary']['requests'], 3)
             self.assertEqual(arm['native']['primary']['completed_requests'], 3)
             self.assertGreater(arm['estimated_api_usd'], 0)
-            self.assertTrue(all(row['quality'] for row in rows if row['arm'] == slot['name']))
+            arm_rows = [row for row in rows if row['namespace'] == slot['namespace']]
+            self.assertTrue(all(row['quality'] for row in arm_rows))
+            self.assertEqual([sum(e['event'] == 'completed' and e['actor'] == 'primary' for e in row['events'])
+                              for row in arm_rows], [2, 1])
+            if continuous:
+                self.assertEqual([row['codex_thread_id'] for row in arm_rows], [sessions[-1]] * 2)
             gateway_log = (directory/'trusted-network'/'gateway-events.log').read_text()
             boundaries = [json.loads(line.split(' ', 1)[1])['session_id'] for line in gateway_log.splitlines()
                           if line.startswith('BENCHMARK_CONVERSATION ')]
-            self.assertEqual(len(set(boundaries)), 2 if slot['name'] == 'compact' else 0)
+            self.assertEqual(len(set(boundaries)), (1 if continuous else 2) if slot['name'] == 'compact' else 0)
         self.assertNotEqual(*sessions)
         leftovers = subprocess.check_output(['docker', 'ps', '-aq', '--filter', 'name=carry-scb-'], text=True)
         self.assertEqual(leftovers.strip(), '')
+        leftover_volumes = subprocess.check_output(['docker', 'volume', 'ls', '-q', '--filter', 'name=carry-scb-'], text=True)
+        self.assertEqual(leftover_volumes.strip(), '')
         networks = subprocess.check_output(['docker', 'network', 'ls', '--format', '{{.Name}}'], text=True).splitlines()
         self.assertFalse(any(name.startswith('carry-agent-') for name in networks))
 
@@ -119,6 +142,138 @@ class OfficialProtectedRuntimeTests(unittest.TestCase):
             self.assertEqual(result.stdout.strip(), 'offline-native-dependency-ready')
             self.assertTrue((workspace/'uv.lock').is_file())
             self.assertTrue(result.setup_stdout or result.setup_stderr)
+
+    def test_actual_offline_evaluator_handles_oversized_uv_cache_without_tmpfs_exhaustion(self):
+        runtime.activate_upstream(self.prepared)
+        from slop_code.execution import runtime as registry
+        _, environment, _ = runtime.official_components(self.prepared, self.contract, 'synthetic_evolution')
+        suffix = os.urandom(6).hex()
+        base_tag = f'scb-oversized-base:{suffix}'
+        oversized_tag = f'scb-oversized-cache:{suffix}'
+        subprocess.run(['docker', 'tag', self.prepared['evaluator_image'], base_tag], check=True, capture_output=True, text=True)
+        try:
+            with tempfile.TemporaryDirectory(dir=self.root) as directory:
+                root = Path(directory)
+                context = root/'context'; context.mkdir()
+                # Non-sparse 530 MiB payload exceeds the 512 MiB /tmp tmpfs cap.
+                (context/'Dockerfile').write_text(
+                    f'FROM {base_tag}\n'
+                    'RUN python -c "f=open(\'/opt/scb-uv-cache/.oversized-cache-fixture\',\'wb\');'
+                    'chunk=b\'x\'*(1024*1024);[f.write(chunk) for _ in range(530)];f.close()" '
+                    '&& chmod a+rw /opt/scb-uv-cache/.oversized-cache-fixture\n'
+                )
+                subprocess.run(['docker', 'build', '--pull=false', '--tag', oversized_tag, str(context)],
+                               check=True, capture_output=True, text=True, timeout=120)
+                oversized_id = subprocess.check_output(
+                    ['docker', 'image', 'inspect', '--format', '{{.Id}}', oversized_tag], text=True).strip()
+                prepared_oversized = {**self.prepared, 'evaluator_image': oversized_id}
+                env_oversized = environment.model_copy(update={
+                    'docker': environment.docker.model_copy(update={'image': oversized_id}),
+                    'setup': environment.setup.model_copy(update={
+                        'eval_commands': ['uv init', 'uv add -r requirements.txt']})})
+                for run_index in (1, 2):
+                    workspace = root/f'workspace-{run_index}'; workspace.mkdir()
+                    (workspace/'requirements.txt').write_text('deepdiff\n')
+                    (workspace/'main.py').write_text(
+                        'import os\n'
+                        'from pathlib import Path\n'
+                        'import deepdiff\n'
+                        'assert os.environ["UV_CACHE_DIR"] == "/opt/scb-uv-cache"\n'
+                        'assert not Path("/tmp/uv-cache").exists()\n'
+                        'marker = Path("/opt/scb-uv-cache/.invocation-marker")\n'
+                        'assert not marker.exists(), "previous invocation leaked into fresh cache volume"\n'
+                        'marker.write_text("isolated")\n'
+                        'print("oversized-cache-isolated-ok")\n'
+                    )
+                    with runtime.protected_runtimes({}, prepared_oversized):
+                        result = registry.EXEC_RUNTIME_REGISTRY['docker'].spawn(env_oversized,
+                            working_dir=workspace, command='uv run main.py', is_evaluation=True,
+                            static_assets={}, mounts={}, env_vars={}).execute(timeout=120)
+                    self.assertEqual(result.exit_code, 0, result.setup_stderr+'\n'+result.stderr)
+                    self.assertEqual(result.stdout.strip(), 'oversized-cache-isolated-ok')
+            leftover_containers = subprocess.check_output(
+                ['docker', 'ps', '-aq', '--filter', 'name=carry-scb-'], text=True)
+            self.assertEqual(leftover_containers.strip(), '')
+            leftover_volumes = subprocess.check_output(
+                ['docker', 'volume', 'ls', '-q', '--filter', 'name=carry-scb-'], text=True)
+            self.assertEqual(leftover_volumes.strip(), '')
+        finally:
+            subprocess.run(['docker', 'rmi', '-f', oversized_tag, base_tag],
+                           check=False, capture_output=True, text=True, timeout=60)
+
+    def test_actual_sharded_image_transfer_execution_and_exact_merge(self):
+        from scripts import slopcodebench_prepare as prepare_mod
+        with tempfile.TemporaryDirectory(dir=self.root) as directory:
+            root = Path(directory)
+            # Prove docker save -> docker load preserves the exact immutable image ID.
+            tarball = root/'prepared-image.tar'
+            subprocess.run(['docker', 'save', '-o', str(tarball), self.prepared['agent_image']],
+                           check=True, capture_output=True, text=True, timeout=120)
+            subprocess.run(['docker', 'load', '-i', str(tarball)],
+                           check=True, capture_output=True, text=True, timeout=120)
+            loaded_id = subprocess.check_output(
+                ['docker', 'image', 'inspect', '--format', '{{.Id}}', self.prepared['agent_image']],
+                text=True).strip()
+            self.assertEqual(loaded_id, self.prepared['agent_image'])
+
+            # Copy prepared receipts into a fresh worker directory and rebind paths.
+            worker_prepared_dir = root/'worker-prepared'
+            worker_prepared_dir.mkdir()
+            shutil.copyfile(self.prepared['prompt'], worker_prepared_dir/'prompt.jinja')
+            shutil.copyfile(self.prepared['environment'], worker_prepared_dir/'environment.yaml')
+            contract = copy.deepcopy(self.contract)
+            contract['repetitions'] = 2
+            contract['settings']['budget_policy'] = 'between-slot-soft'
+            contract_path = worker_prepared_dir/'contract.json'
+            contract_path.write_text(json.dumps(contract, indent=2, sort_keys=True))
+            prepared = prepare_mod.relocate_prepared(
+                self.prepared, worker_prepared_dir,
+                source_root=self.prepared['source_root'],
+                upstream_root=self.prepared['upstream_root'],
+                problems_root=self.prepared['problems_root'],
+            )
+            src_readiness = Path(next(iter(self.prepared['tasks'].values()))['readiness']).parent
+            if src_readiness.is_dir() and any(src_readiness.glob('*.json')):
+                shutil.copytree(src_readiness, worker_prepared_dir/'readiness')
+            else:
+                runtime.preflight(contract, prepared, verify_sources=False, require_readiness=False)
+                runtime.prepare_readiness(contract, prepared)
+            full_plan = runtime.preflight(contract, prepared, verify_sources=False, require_readiness=True)
+
+            shard_dirs = []
+            with fixture.FixtureNetwork(self.provider), patch.dict(os.environ, {}, clear=False):
+                os.environ.pop('BENCHMARK_BUDGET_STATE', None)
+                for idx in (0, 1):
+                    shard_plan = comparison.partition_plan(full_plan, idx, 2)
+                    shard_out = root/f'shard-{idx}'
+                    shard_report = comparison.dispatch(
+                        shard_plan, contract, prepared, shard_out, runtime.run_slot,
+                        budget_usd=5.0, shard_index=idx, shard_count=2)
+                    self.assertEqual(shard_report['shard']['index'], idx)
+                    self.assertEqual(shard_report['shard']['count'], 2)
+                    self.assertEqual(shard_report['expected_records'], 4)
+                    self.assertTrue(shard_report['comparison_valid'])
+                    shard_dirs.append(shard_out)
+
+            merged_out = root/'merged'
+            merge_res = subprocess.run(
+                [sys.executable, '-B', '-m', 'scripts.slopcodebench',
+                 '--contract', str(contract_path),
+                 '--merge-shards', str(shard_dirs[1]), str(shard_dirs[0]),
+                 '--output', str(merged_out)],
+                cwd=SOURCE, capture_output=True, text=True, timeout=60, check=False)
+            self.assertEqual(merge_res.returncode, 0, merge_res.stderr)
+            merged = json.loads(merge_res.stdout)
+            self.assertEqual(merged['shard_count'], 2)
+            self.assertEqual(merged['expected_records'], 8)
+            self.assertTrue(merged['comparison_valid'])
+            self.assertTrue(merged['cost_comparison_complete'])
+            self.assertEqual(merged['paired']['both_resolved'], 4)
+            leftovers = subprocess.check_output(['docker', 'ps', '-aq', '--filter', 'name=carry-scb-'], text=True)
+            self.assertEqual(leftovers.strip(), '')
+            leftover_volumes = subprocess.check_output(
+                ['docker', 'volume', 'ls', '-q', '--filter', 'name=carry-scb-'], text=True)
+            self.assertEqual(leftover_volumes.strip(), '')
 
     def test_actual_native_trace_helpers_use_owned_input_before_read_or_copy(self):
         runtime.activate_upstream(self.prepared)

@@ -4,6 +4,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import tempfile
 import unittest
@@ -118,6 +119,12 @@ class PreparationTests(unittest.TestCase):
                 with self.assertRaises(ValueError): evaluator.corrected_bytes(original+b'\n')
 
     def test_prepares_real_contract_then_runs_only_gold_cli(self):
+        self.check_prepares_real_contract_then_runs_only_gold_cli('codex', '0.147.0', 'codex-cli 0.147.0')
+
+    def test_prepares_pi_contract_then_runs_only_gold_cli(self):
+        self.check_prepares_real_contract_then_runs_only_gold_cli('pi', '0.84.2', '0.84.2')
+
+    def check_prepares_real_contract_then_runs_only_gold_cli(self, harness, version, version_stdout):
         self.assertIsNotNone(importlib.util.find_spec('scripts.slopcodebench_prepare'),
                              'missing hosted official SCB preparation helper')
         prepare = importlib.import_module('scripts.slopcodebench_prepare')
@@ -148,10 +155,16 @@ class PreparationTests(unittest.TestCase):
                     return subprocess.CompletedProcess(args, 0, image+'\n', '')
                 if args[:2] == ['docker', 'run']:
                     self.assertIn('--network=none', args)
-                    return subprocess.CompletedProcess(args, 0, 'codex-cli 0.147.0\n'+native_hash+'  /bin/codex\n', '')
+                    executable = '/opt/scb-harness/bin/pi' if harness == 'pi' else 'codex'
+                    self.assertEqual(shlex.split(args[-1])[0:2], [executable, '--version'])
+                    return subprocess.CompletedProcess(args, 0, version_stdout+'\n'+native_hash+'  '+executable+'\n', '')
                 return subprocess.CompletedProcess(args, 0, '', '')
 
             selection = json.loads(prepare.SELECTION.read_text())
+            selection_path = root/'selection.json'
+            if harness == 'pi':
+                selection.update(harness='pi', session_mode='continuous')
+            selection_path.write_text(json.dumps(selection))
             definition = {'prompt': prompt, 'pass_policy': 'any', 'timeout_seconds': 7200,
                           'environment': {'type': 'docker', 'docker': {'image': 'unprepared'},
                               'commands': {'command': 'uv run', 'entry_file': '{entry_file}.py'}},
@@ -162,7 +175,7 @@ class PreparationTests(unittest.TestCase):
                     patch.object(runtime.evaluator, 'install', return_value=runtime.evaluator.identity()), \
                     patch.object(runtime, 'verify_checkout') as verify:
                 contract, prepared = prepare.prepare(root/'prepared', upstream, problems, carry,
-                                                     execute=execute)
+                                                     selection_path=selection_path, execute=execute)
             self.assertEqual(verify.call_count, 3)
             self.assertEqual(contract['selection'], [{'id': 'cfgpipe', 'checkpoints': selection['checkpoints']}])
             self.assertEqual(contract['settings']['model'], 'gpt-6-luna')
@@ -170,8 +183,9 @@ class PreparationTests(unittest.TestCase):
             self.assertEqual(contract['settings']['scb_pass_policy'], 'any')
             self.assertEqual(contract['settings']['scb_correctness_policy'], 'all-cases')
             self.assertEqual(contract['settings']['timeout_seconds'], 7200)
-            self.assertEqual(contract['settings']['codex_version'], '0.147.0')
-            self.assertEqual(contract['settings']['codex_sha256'], native_hash)
+            self.assertEqual(contract['settings'][f'{harness}_version'], version)
+            self.assertEqual(contract['settings'][f'{harness}_sha256'], native_hash)
+            self.assertEqual(contract['settings'].get('harness', 'codex'), harness)
             self.assertEqual(contract['proxy']['CARRY_PROXY_CLASSIFIER_MODEL'], 'gpt-6-luna')
             self.assertEqual(contract['proxy']['CARRY_PROXY_CLASSIFIER_EFFORT'], 'low')
             self.assertEqual(prepared['agent_image'], image)
@@ -195,7 +209,8 @@ class PreparationTests(unittest.TestCase):
                     patch.object(runtime.evaluator, 'install', return_value=runtime.evaluator.identity()), \
                     patch.object(runtime, 'verify_checkout'):
                 with self.assertRaises(subprocess.CalledProcessError):
-                    prepare.prepare(root/'failed-gold', upstream, problems, carry, execute=fail_gold)
+                    prepare.prepare(root/'failed-gold', upstream, problems, carry,
+                                    selection_path=selection_path, execute=fail_gold)
             self.assertFalse((root/'failed-gold/readiness/cfgpipe.json').exists())
 
     @unittest.skipUnless(os.environ.get('SCB_OFFICIAL_REPORT_MODULE'), 'explicit pinned report component required')

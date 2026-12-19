@@ -36,6 +36,19 @@ fn python_fixture(script: &str) -> Command {
     command
 }
 
+#[test]
+fn reviewer_carries_explicit_breakpoint_across_append_repeat_and_restart() {
+    let output = python_fixture("../scripts/test_reviewer_breakpoints_wire.py")
+        .output()
+        .expect("run reviewer breakpoint fixture");
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+}
+
 fn state_regression(selector: &str) {
     let evidence = tempfile::tempdir().unwrap();
     let output = python_fixture("proxy_state_regressions.py")

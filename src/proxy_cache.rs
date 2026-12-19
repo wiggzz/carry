@@ -373,8 +373,48 @@ fn input_identity(input: &[Value]) -> String {
     serialized_identity(&input).1
 }
 
+fn explicit_marker(item: &Value) -> bool {
+    item["content"].as_array().is_some_and(|blocks| {
+        blocks
+            .iter()
+            .any(|block| block["prompt_cache_breakpoint"]["mode"] == "explicit")
+    })
+}
+
 impl CacheEvidence {
+    // A positive aggregate receipt is a bounded placement hint, not evidence
+    // about which explicit endpoint was populated or how many tokens it holds.
+    pub(super) fn recent_write_hint(&self, at: u64) -> bool {
+        self.native_write_tokens.is_some_and(|tokens| tokens > 0)
+            && at
+                .checked_sub(self.at)
+                .is_some_and(|age| age < self.ttl_seconds)
+    }
+
+    pub(super) fn placement_hint_matches(
+        &self,
+        body: &Value,
+        resolved: Option<&carry::models::ResolvedModel>,
+        credential: &str,
+        at: u64,
+    ) -> bool {
+        resolved.is_some_and(|model| model.explicit_cache_transport)
+            && self.recent_write_hint(at)
+            && self.matches_scope(body, resolved, credential, at)
+    }
+
     pub fn matches(
+        &self,
+        body: &Value,
+        resolved: Option<&carry::models::ResolvedModel>,
+        credential: &str,
+        at: u64,
+    ) -> bool {
+        resolved.is_some_and(|model| model.cache_retention(body).minimum_seconds().is_some())
+            && self.matches_scope(body, resolved, credential, at)
+    }
+
+    fn matches_scope(
         &self,
         body: &Value,
         resolved: Option<&carry::models::ResolvedModel>,
@@ -384,8 +424,7 @@ impl CacheEvidence {
         let Some(input) = body["input"].as_array() else {
             return false;
         };
-        resolved.is_some_and(|model| model.cache_retention(body).minimum_seconds().is_some())
-            && self.at <= at
+        self.at <= at
             && self.route.as_ref() == resolved.map(|r| &r.route)
             && self.credential_sha256 == credential
             && self.input_len <= input.len()
@@ -520,20 +559,22 @@ pub(super) fn observe(
     if total < capability.minimum_prefix_tokens as u64 {
         return false;
     }
-    let end = if body["prompt_cache_options"]["mode"] == "explicit" {
-        input
-            .iter()
-            .rposition(|item| {
-                item["content"].as_array().is_some_and(|blocks| {
-                    blocks
-                        .iter()
-                        .any(|block| block["prompt_cache_breakpoint"]["mode"] == "explicit")
-                })
-            })
-            .map_or(input.len(), |i| i + 1)
-    } else {
-        input.len()
-    };
+    let explicit_end = (body["prompt_cache_options"]["mode"] == "explicit")
+        .then(|| input.iter().rposition(explicit_marker).map(|i| i + 1))
+        .flatten();
+    let last_marker_precedes_tail = explicit_end.is_some_and(|end| end < input.len());
+    // On explicitly attested transports, the scenario TTL only bounds hints.
+    // It never substitutes for a documented read or write billing window.
+    let observation_ttl =
+        if ttl_seconds == 0 && model.explicit_cache_transport && last_marker_precedes_tail {
+            model
+                .scenario_cache_policy
+                .as_ref()
+                .map_or(0, |policy| policy.ttl_seconds)
+        } else {
+            ttl_seconds
+        };
+    let end = explicit_end.unwrap_or(input.len());
     let input = &input[..end];
     let written = quantities.reported_write();
     let write_window = time.dispatched_at.and_then(|not_before| {
@@ -574,7 +615,7 @@ pub(super) fn observe(
             0.0
         },
         at,
-        ttl_seconds,
+        ttl_seconds: observation_ttl,
         native_cached_fraction: cached as f64 / total as f64,
         native_input_tokens: Some(total),
         native_write_tokens: written,
@@ -587,6 +628,9 @@ pub(super) fn observe(
     // revoke compatible prefixes. Mutation order in the atomic history owner,
     // not timestamp ties, orders observations. Keep one latest raw observation
     // beside the immutable write fact; unrelated namespaces stay independent.
+    // A marked prefix before a mutable tail also has a placement hint. Keep it
+    // at its original timestamp when the aggregate receipt cannot replace it.
+    // This does not preserve or create any whole-input economic proof.
     cache.retain(|old| {
         old.base_sha256 != e.base_sha256
             || old.route != e.route
@@ -595,6 +639,15 @@ pub(super) fn observe(
             || old.input_sha256 != input_identity(&input[..old.input_len])
             || (quantities.read_covers_whole_input() == Some(true)
                 && old.covered_prefix_at(at).is_some())
+            || (last_marker_precedes_tail
+                && old.read_window.is_none()
+                && old.write_window.is_none()
+                && old.recent_write_hint(at)
+                && (old.input_len < end || !e.recent_write_hint(at))
+                && old
+                    .input_len
+                    .checked_sub(1)
+                    .is_some_and(|i| explicit_marker(&input[i])))
     });
     cache.push(e);
     trim(cache, at);

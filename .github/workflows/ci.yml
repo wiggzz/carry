@@ -214,6 +214,7 @@ jobs:
           scripts/test_swebench_benchmark.py
           scripts/test_swebench_live_runner.py
           scripts/test_swebench_smoke.py
+          scripts/test_swebench_image_retention.py
           scripts/test_swebench_preparation_compat.py
           scripts/test_probe_matplotlib_solver.py
           scripts/test_probe_matplotlib_preparation.py
@@ -511,11 +512,12 @@ jobs:
       - name: Official SCB report component contract (model-free, no Docker)
         env:
           SCB_OFFICIAL_REPORT_MODULE: ${{ github.workspace }}/.scb-upstream/src/slop_code/evaluation/report.py
+          SCB_PINNED_RUNTIME_ROOT: ${{ github.workspace }}/.scb-upstream
           SCB_CARRY_BINARY: ${{ github.workspace }}/.scb-carry/carry
         run: >-
           .scb-upstream/.venv/bin/python -B -m unittest -v
           scripts.test_benchmark_comparison scripts.test_slopcodebench
-          scripts.test_slopcodebench_prepare scripts.test_slopcodebench_workflow
+          scripts.test_slopcodebench_prepare scripts.test_slopcodebench_dependencies scripts.test_slopcodebench_sharding scripts.test_slopcodebench_workflow
           scripts.test_slopcodebench_cohort scripts.test_slopcodebench_cohort_readiness scripts.test_slopcodebench_cohort_runtime
       - name: Actual official runner, native exec/retry, gold evaluator, containment and paired receipts
         if: ${{ !cancelled() }}
@@ -550,7 +552,9 @@ jobs:
             ${{ runner.temp }}/scb-protected-synthetic/late-reviewer
             ${{ runner.temp }}/scb-protected-synthetic/late-reviewer-final
             ${{ runner.temp }}/scb-protected-synthetic/paired
+            ${{ runner.temp }}/scb-protected-synthetic/continuous-paired
             ${{ runner.temp }}/scb-protected-synthetic/provider-synthetic.log
+            ${{ runner.temp }}/scb-protected-synthetic/provider-synthetic-continuous.log
             ${{ runner.temp }}/scb-protected-synthetic/swe-native
           if-no-files-found: warn
           retention-days: 7
@@ -636,6 +640,12 @@ jobs:
           CARRY_HOSTED_TOOL_FIXTURE_CODEX="$RUNNER_TEMP/proxy-clients/node_modules/.bin/codex" \
           CARRY_HOSTED_TOOL_FIXTURE_OUTPUT="$RUNNER_TEMP/proxy-codex-hosted-tool-fixture" \
             python3 -B -m unittest -v scripts.test_codex_hosted_tools
+
+      - name: Pinned Pi SCB checkpoint resume over HTTP Responses
+        run: |
+          test -x "$RUNNER_TEMP/proxy-clients/node_modules/.bin/pi"
+          SCB_PI_BINARY="$RUNNER_TEMP/proxy-clients/node_modules/.bin/pi" \
+            python3 -B -m unittest -v scripts.test_slopcodebench_pi
 
       - name: Preserve credential-free Codex hosted-tool fixture evidence
         if: always()

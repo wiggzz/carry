@@ -1,0 +1,87 @@
+---
+name: SWE-bench image retention
+
+on:
+  schedule:
+    - cron: '23 9 * * 1'
+  workflow_dispatch:
+    inputs:
+      approved_plan:
+        description: Leave empty for preview; paste the reviewed preview SHA-256 to delete
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: swe-bench-image-retention
+  cancel-in-progress: false
+
+env:
+  RETENTION_REPOSITORY: ${{ vars.SWEBENCH_RETENTION_REPOSITORY }}
+  RETAIN_CATALOGS: ${{ vars.SWEBENCH_RETAIN_CATALOGS }}
+  PYTHONDONTWRITEBYTECODE: '1'
+
+jobs:
+  preview:
+    if: >-
+      github.repository == 'wiggzz/carry' && github.ref == 'refs/heads/main' &&
+      !inputs.approved_plan && vars.SWEBENCH_RETENTION_PREVIEW_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: aws-actions/configure-aws-credentials@00943011d9042930efac3dcd3a170e4273319bc8
+        with:
+          role-to-assume: ${{ secrets.SWEBENCH_RETENTION_PREVIEW_ROLE_ARN }}
+          aws-region: us-east-1
+          mask-aws-account-id: true
+      - name: Preview registry retention
+        run: >-
+          python3 -m scripts.swebench_image_retention
+          --repository "$RETENTION_REPOSITORY" --retain-catalogs "$RETAIN_CATALOGS"
+          --report retention-plan.json
+      - uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08
+        with:
+          name: swebench-image-retention-plan
+          path: retention-plan.json
+
+  apply:
+    if: >-
+      github.repository == 'wiggzz/carry' && github.ref == 'refs/heads/main' &&
+      github.event_name == 'workflow_dispatch' && inputs.approved_plan
+    environment: swe-bench-image-prune
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: aws-actions/configure-aws-credentials@00943011d9042930efac3dcd3a170e4273319bc8
+        with:
+          role-to-assume: ${{ secrets.SWEBENCH_RETENTION_APPLY_ROLE_ARN }}
+          aws-region: us-east-1
+          mask-aws-account-id: true
+      - name: Revalidate and apply approved retention plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APPROVED_PLAN: ${{ inputs.approved_plan }}
+          BENCHMARK_AWS_REGION: ${{ vars.BENCHMARK_AWS_REGION }}
+        run: >-
+          python3 -m scripts.swebench_image_retention
+          --repository "$RETENTION_REPOSITORY" --retain-catalogs "$RETAIN_CATALOGS"
+          --report retention-plan.json --approved-plan "$APPROVED_PLAN"
+      - uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08
+        if: ${{ !cancelled() }}
+        with:
+          name: swebench-image-retention-plan
+          path: retention-plan.json

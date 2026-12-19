@@ -49,7 +49,7 @@ def prepare(root, upstream, carry):
 RUN pip install --no-cache-dir uv==0.9.7
 ENV UV_CACHE_DIR=/opt/scb-uv-cache UV_PYTHON_DOWNLOADS=never SSL_CERT_FILE=/opt/fixture-cert.pem
 COPY warm-cache.sh /opt/warm-cache.sh
-RUN uvx --with=pytest --with=pytest-json-ctrf --with=pytest-json-report --with=pytest-timeout --with=jsonschema --with=deepdiff pytest --version && sh /opt/warm-cache.sh && chmod -R a+rX /opt/scb-uv-cache
+RUN uvx --with=pytest --with=pytest-json-ctrf --with=pytest-json-report --with=pytest-timeout --with=jsonschema --with=deepdiff pytest --version && sh /opt/warm-cache.sh && chmod -R a+rwX /opt/scb-uv-cache
 COPY codex.py /usr/local/bin/codex
 COPY carry /opt/swebench-harness/bin/carry
 COPY fixture-cert.pem /opt/fixture-cert.pem

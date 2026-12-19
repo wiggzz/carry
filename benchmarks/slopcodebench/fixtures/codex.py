@@ -13,7 +13,7 @@ if '--version' in sys.argv:
     raise SystemExit(0)
 assert sys.argv[1] == 'exec'
 assert any(sys.argv[i:i+2] == ['--config', 'web_search="disabled"'] for i in range(len(sys.argv)-1))
-resume = sys.argv[2:4] == ['resume', '--last']
+resume = sys.argv[2] == 'resume'
 prompt = sys.argv[4] if resume else sys.argv[2]
 home = Path(os.environ['HOME'])
 assert not os.environ['OPENAI_API_KEY'].startswith('synthetic-provider-')
@@ -31,13 +31,17 @@ else:
 state = home/'.codex'/'synthetic-conversation.json'
 if resume:
     prior = json.loads(state.read_text())
-    checkpoint, conversation, history = prior['checkpoint'], prior['conversation'], prior['history']
+    conversation, history = prior['conversation'], prior['history']
+    assert sys.argv[3] in ('--last', conversation)
 else:
-    checkpoint = 2 if 'checkpoint_2' in prompt else 1
-    if checkpoint == 2:
-        assert Path('main.py').exists(), 'workspace did not survive the spec update'
-        assert (home/'persistent-marker').exists(), 'HOME did not survive the spec update'
-    conversation, history = uuid.uuid4().hex, []
+    conversation, history = str(uuid.uuid4()), []
+checkpoint = (2 if 'checkpoint_2' in prompt else 1) if not resume or 'checkpoint_' in prompt else prior['checkpoint']
+if checkpoint == 2:
+    assert Path('main.py').exists(), 'workspace did not survive the spec update'
+    assert (home/'persistent-marker').exists(), 'HOME did not survive the spec update'
+    if resume:
+        assert 'checkpoint_1' in json.dumps(history), 'earlier spec missing from resumed history'
+print(json.dumps({'type': 'thread.started', 'thread_id': conversation}), flush=True)
 (home/'persistent-marker').write_text('synthetic')
 history.append({'role': 'user', 'content': [{'type': 'input_text', 'text': prompt}]})
 body = {'model': 'gpt-6-luna', 'input': history, 'stream': False, 'store': False}

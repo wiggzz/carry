@@ -259,9 +259,20 @@ class BrowserRetention(unittest.TestCase):
                 # known retained allocation. A clean document has no app timers.
                 command(session + '/url', {'url': 'about:blank'})
                 wait("location.href==='about:blank' && document.readyState==='complete'")
-                evaluate("new Promise(resolve=>setTimeout(resolve,0))")
-                cdp('HeapProfiler.collectGarbage')
-                baseline = cdp('Memory.getDOMCounters')['nodes']
+                # Navigation can leave the previous document counted through
+                # the first GC roundtrip. Establish a settled blank-document
+                # baseline before measuring the exact retained allocation.
+                calibration = []
+                for _ in range(10):
+                    evaluate("new Promise(resolve=>setTimeout(resolve,0))")
+                    cdp('HeapProfiler.collectGarbage')
+                    calibration.append(cdp('Memory.getDOMCounters')['nodes'])
+                    if len(calibration) >= 3 and len(set(calibration[-3:])) == 1:
+                        break
+                else:
+                    self.fail(f'blank document DOM counters did not settle: {calibration}')
+                baseline = calibration[-1]
+                report['dom_calibration_samples'] = calibration
                 evaluate("window.retentionNegativeControl=Array.from({length:120},()=>document.createElement('div'));undefined")
                 evaluate("new Promise(resolve=>setTimeout(resolve,0))")
                 cdp('HeapProfiler.collectGarbage')
