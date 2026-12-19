@@ -86,7 +86,7 @@ def grade_cache_records(records, history, *, unknown_retention=False):
         assert nonnegative(record['native_cached_fraction']) and record['native_cached_fraction'] <= 1
         assert record['at'] > 0
         if unknown_retention:
-            assert record['ttl_seconds'] == record['estimated_tokens'] == 0
+            assert record['estimated_tokens'] == 0
             assert {'write_window', 'read_window'}.isdisjoint(record)
         else:
             assert record['ttl_seconds'] == 1800
@@ -121,10 +121,18 @@ def grade_cache_records(records, history, *, unknown_retention=False):
             assert record['native_cached_fraction'] == 1
         # A raw read or an untimed/partial write remains valid observation data;
         # this schema grader must not promote it to reusable prefix evidence.
-        assert any(0 < record['input_len'] <= len(body['input'])
-                   and record['input_sha256'] == digest(without_markers(body['input'][:record['input_len']]))
-                   and record['base_sha256'] == digest({k: v for k, v in body.items() if k not in ('input', 'stream')})
-                   for body in history), 'cache identity must bind an actual wire prefix and settings'
+        end = record['input_len']
+        matching = [body for body in history if 0 < end <= len(body['input'])
+                    and record['input_sha256'] == digest(without_markers(body['input'][:end]))
+                    and record['base_sha256'] == digest({k: v for k, v in body.items() if k not in ('input', 'stream')})]
+        assert matching, 'cache identity must bind an actual wire prefix and settings'
+        if unknown_retention:
+            # Only the attested reviewer wires in this fixture can carry a
+            # placement deadline. It isn't a provider billing window.
+            hint = any(body.get('prompt_cache_options', {}).get('mode') == 'explicit'
+                       and end < len(body['input']) and end == max(boundaries(body), default=0)
+                       for body in matching)
+            assert record['ttl_seconds'] == (1800 if hint else 0), 'gateway placement deadline'
 
 
 def boundaries(body):

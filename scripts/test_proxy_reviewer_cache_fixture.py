@@ -137,6 +137,27 @@ class SimulatorTests(unittest.TestCase):
             with self.subTest(mutation=mutation), self.assertRaises(AssertionError):
                 fixture.grade_cache_records([entry], [changed])
 
+    def test_gateway_hint_deadline_is_not_a_billing_window(self):
+        import hashlib
+        digest = lambda v: hashlib.sha256(json.dumps(v, sort_keys=True, separators=(',', ':'),
+                                                     ensure_ascii=False).encode()).hexdigest()
+        body = body_for(1, 0, [])
+        end = len(body['input']) - 1
+        record = {'route': None, 'credential_sha256': 'fixture',
+                  'base_sha256': digest({k: v for k, v in body.items() if k not in ('input', 'stream')}),
+                  'input_sha256': digest(fixture.without_markers(body['input'][:end])),
+                  'input_len': end, 'estimated_tokens': 0, 'at': 1,
+                  'ttl_seconds': 1800, 'native_cached_fraction': 0}
+        fixture.grade_cache_records([record], [body], unknown_retention=True)
+        unmarked = dict(body, input=fixture.without_markers(body['input']))
+        with self.assertRaisesRegex(AssertionError, 'gateway placement deadline'):
+            fixture.grade_cache_records([record], [unmarked], unknown_retention=True)
+        fixture.grade_cache_records([dict(record, ttl_seconds=0)], [unmarked], unknown_retention=True)
+        for invalid in (dict(record, estimated_tokens=1),
+                        dict(record, write_window={'not_before': 1, 'not_after': 1, 'lifetime': 1800})):
+            with self.assertRaises(AssertionError):
+                fixture.grade_cache_records([invalid], [body], unknown_retention=True)
+
     def test_implicit_lookup_horizon_and_no_eligible_ending(self):
         for growth, expected in ((20, 2048), (21, 0)):
             with self.subTest(growth=growth), Provider() as provider:
