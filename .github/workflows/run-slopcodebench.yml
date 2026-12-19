@@ -1,4 +1,4 @@
-name: Paired SCB with official grading (manual)
+name: Real SCB single-task Carry activation pilot (manual)
 
 on:
   workflow_dispatch:
@@ -14,7 +14,7 @@ on:
         required: true
         default: '1'
       execute_paid:
-        description: 'Run both arms specified by the frozen selection after gold readiness (model spend)'
+        description: 'Run only Carry on frozen circuit_eval after gold readiness (model spend)'
         type: boolean
         required: true
         default: false
@@ -55,6 +55,7 @@ jobs:
         run: printf 'SCB_OUTPUT=%s\n' "$SCB_OUTPUT" >> "$GITHUB_ENV"
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
+          ref: 4cb43a277b2cdbcae73d63c854cf8050de14872e
           persist-credentials: false
       - name: Pinned official runner
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -183,16 +184,13 @@ jobs:
           retention-days: 14
 
   run-shard:
-    name: Shard ${{ matrix.label }} (${{ matrix.index }}/${{ matrix.count }})
+    name: One real circuit_eval task through Carry (no direct arm)
     needs: prepare
     if: ${{ inputs.execute_paid }}
     runs-on: ubuntu-latest
     environment: swe-bench
     # One pair per shard reduces wall time; a long trajectory can still hit the hosted ceiling.
     timeout-minutes: 360
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
     env:
       SCB_PYTHON: ${{ github.workspace }}/.scb-upstream/.venv/bin/python
     steps:
@@ -202,6 +200,7 @@ jobs:
         run: printf 'SCB_OUTPUT=%s\n' "$SCB_OUTPUT" >> "$GITHUB_ENV"
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
+          ref: 4cb43a277b2cdbcae73d63c854cf8050de14872e
           persist-credentials: false
       - name: Pinned official runner
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -262,127 +261,72 @@ jobs:
           PY
       # The Environment key is exposed ONLY after verified preflight on the loaded immutable image.
       # Neither the agent image nor evaluator receives this provider credential.
-      - name: Explicitly authorized real paired execution
+      - name: Explicitly authorized real Carry-only task (normal tools and coding)
         env:
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
-          SHARD_INDEX: ${{ matrix.index }}
-          SHARD_COUNT: ${{ matrix.count }}
-          SHARD_BUDGET_USD: ${{ needs.prepare.outputs.per_shard_budget_usd }}
+          PILOT_BUDGET_USD: ${{ inputs.budget_usd }}
         run: |
           set -euo pipefail
           test -n "$OPENAI_API_KEY"
-          "$SCB_PYTHON" -B -m scripts.slopcodebench \
-            --contract "$SCB_OUTPUT/prepared/contract.json" \
-            --prepared "$SCB_OUTPUT/prepared/prepared.json" \
-            --run --allow-paid \
-            --shard-index "$SHARD_INDEX" --shard-count "$SHARD_COUNT" \
-            --budget-usd "$SHARD_BUDGET_USD" \
-            --output "$SCB_OUTPUT/shard" \
-            > "$SCB_OUTPUT/shard-summary.json"
-      - name: Retain bounded shard outcome evidence
-        if: always()
-        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08
-        with:
-          name: official-scb-shard-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.index }}
-          path: |
-            ${{ runner.temp }}/official-scb/shard
-            ${{ runner.temp }}/official-scb/shard-summary.json
-          if-no-files-found: warn
-          retention-days: 14
-
-  merge:
-    name: Merge shards and verify fixed denominator (no secrets)
-    needs: [prepare, run-shard]
-    if: ${{ always() && needs.prepare.result == 'success' && inputs.execute_paid }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    env:
-      SCB_PYTHON: python3
-    steps:
-      - name: Initialize merge output directory
-        env:
-          SCB_OUTPUT: ${{ runner.temp }}/official-scb
-        run: printf 'SCB_OUTPUT=%s\n' "$SCB_OUTPUT" >> "$GITHUB_ENV"
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
-        with:
-          python-version: '3.12'
-      - name: Download preparation receipts (no secrets)
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with:
-          name: official-scb-prepare-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/official-scb
-      - name: Download all shard outcome artifacts (no secrets)
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with:
-          pattern: official-scb-shard-${{ github.run_id }}-${{ github.run_attempt }}-*
-          path: ${{ runner.temp }}/official-scb/shards
-      - name: Merge shard outcomes with exact-denominator validation (no secrets)
-        env:
-          EXPECTED_SHARDS: ${{ needs.prepare.outputs.shard_count }}
-        run: |
-          set -euo pipefail
-          "$SCB_PYTHON" - <<'PY'
-          import os, subprocess, sys
-          from pathlib import Path
-          output = Path(os.environ['SCB_OUTPUT'])
-          expected = int(os.environ['EXPECTED_SHARDS'])
-          shard_dirs = [p.parent for p in sorted((output/'shards').glob('*/shard/plan.json'))]
-          if len(shard_dirs) != expected:
-              raise SystemExit(f'expected {expected} shard artifacts, found {len(shard_dirs)}')
-          result = subprocess.run(
-              [sys.executable, '-B', '-m', 'scripts.slopcodebench',
-               '--contract', str(output/'prepared/contract.json'),
-               '--merge-shards', *[str(d) for d in shard_dirs],
-               '--output', str(output/'paired')],
-              check=True, capture_output=True, text=True,
-          )
-          (output/'paired-summary.json').write_text(result.stdout)
-          PY
-      - name: Reject incomplete or unpriced comparison (no secrets)
-        run: |
-          "$SCB_PYTHON" - <<'PY'
+          "$SCB_PYTHON" -B - <<'PY'
           import json, os
           from pathlib import Path
-          from scripts.benchmark_comparison import fingerprint, summarize
-          from scripts.slopcodebench import plan as canonical_plan
-          output = Path(os.environ['SCB_OUTPUT'])
-          root = output/'paired'
-          contract = json.loads((output/'prepared/contract.json').read_text())
-          if json.loads((root/'contract.json').read_text()) != contract:
-              raise SystemExit('execution contract differs from frozen preparation')
-          if 'study_selection_sha256' in contract:
-              selection = json.loads((output/'prepared/selection.json').read_text())
-              if fingerprint(selection) != contract['study_selection_sha256']:
-                  raise SystemExit('frozen study selection changed')
-          plan = canonical_plan(contract)
-          if json.loads((root/'plan.json').read_text()) != plan:
-              raise SystemExit('execution plan differs from frozen contract')
-          rows = [json.loads(line) for line in (root/'records.jsonl').read_text().splitlines()]
-          report = summarize(plan, rows)
-          if len(rows) != plan['expected_records']:
-              raise SystemExit('missing frozen checkpoint-arm outcomes')
-          if any(row['status'] != 'evaluated' for row in rows):
-              raise SystemExit('incomplete official evaluation; retain all slots, do not selectively retry')
-          if any(arm['estimated_api_usd'] is None for arm in report['arms'].values()):
-              raise SystemExit('native accounting is incomplete')
+          from scripts import slopcodebench as scb
+          from scripts import slopcodebench_runtime as runtime
+          from scripts.benchmark_comparison import fingerprint, summarize_arm
+          root = Path(os.environ['SCB_OUTPUT'])
+          contract = json.loads((root/'prepared/contract.json').read_text())
+          prepared = json.loads((root/'prepared/prepared.json').read_text())
+          expected_checkpoints = ['checkpoint_'+str(i) for i in range(1, 9)]
+          if contract['source_commit'] != '4cb43a277b2cdbcae73d63c854cf8050de14872e' or contract['repetitions'] != 1:
+              raise SystemExit('source or repetition differs from single-task pilot')
+          if contract['selection'] != [{'id':'circuit_eval','checkpoints':expected_checkpoints}]:
+              raise SystemExit('task/checkpoint denominator differs from pilot')
+          s = contract['settings']
+          if (s.get('harness'), s.get('session_mode'), s.get('model'), s.get('reasoning')) != ('pi','continuous','gpt-6.2-sol','medium'):
+              raise SystemExit('native agent settings differ from frozen pilot')
+          if contract['proxy'] != {'CARRY_PROXY_CLASSIFIER_MODEL':'gpt-6-luna','CARRY_PROXY_CLASSIFIER_EFFORT':'low'}:
+              raise SystemExit('reviewer settings differ from frozen pilot')
+          slots = [slot for slot in scb.plan(contract)['slots'] if slot['name']=='compact']
+          if len(slots) != 1 or slots[0]['proxy_mode'] != 'compact':
+              raise SystemExit('expected exactly one Carry-only slot')
+          slot = slots[0]
+          protocol = {'kind':'single-arm real-agent SCB activation pilot, not paired efficacy',
+              'contract_sha256':fingerprint(contract), 'slot':slot, 'expected_records':8,
+              'source_commit':contract['source_commit'], 'coding_goal_and_tools_unchanged':True,
+              'ordinary_native_output_settings':True, 'extra_review_barrier':False,
+              'carry_economic_settings':'unchanged defaults', 'direct_arm_executed':False,
+              'budget_policy':'existing approximate allowance; between-slot target, not a hard cap',
+              'budget_target_usd':os.environ['PILOT_BUDGET_USD']}
+          (root/'pilot-protocol.json').write_text(json.dumps(protocol,indent=2)+'\n')
+          rows = runtime.run_slot(contract, slot, prepared, root/'carry-pilot')
+          summary = {'kind':protocol['kind'], 'task_id':'circuit_eval', 'outcomes':rows,
+              'carry_only':summarize_arm(rows), 'cost_savings_claim':False}
+          (root/'pilot-summary.json').write_text(json.dumps(summary,indent=2)+'\n')
+          expected = {(slot['namespace'], c) for c in expected_checkpoints}
+          seen = [(r['namespace'],r['checkpoint']) for r in rows]
+          if len(seen)!=8 or len(set(seen))!=8 or set(seen)!=expected:
+              raise SystemExit('incomplete, duplicate or unexpected pilot outcomes; retain all diagnostics')
+          if any(r.get('task_id')!='circuit_eval' or r.get('arm')!='compact' or r.get('contract_sha256')!=fingerprint(contract) for r in rows):
+              raise SystemExit('pilot outcome provenance mismatch')
+          if any(r['status']!='evaluated' for r in rows):
+              raise SystemExit('pilot includes unresolved inference/evaluator/infrastructure failures; do not retry slots')
+          if summary['carry_only']['estimated_api_usd'] is None:
+              raise SystemExit('pilot native billing is incomplete; preserve actual results')
+          print(json.dumps({'kind':protocol['kind'],'official_checkpoint_outcomes':len(rows),'official_resolved':summary['carry_only']['resolved'],'modeled_api_usd':summary['carry_only']['estimated_api_usd']}))
           PY
-      - name: Retain bounded public receipts and raw outcome evidence on failure
+      - name: Retain actual single-task results even without compaction
         if: always()
         uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08
         with:
-          name: official-scb-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: official-scb-carry-pilot-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
-            ${{ runner.temp }}/official-scb/preparation.log
             ${{ runner.temp }}/official-scb/prepared/contract.json
             ${{ runner.temp }}/official-scb/prepared/prepared.json
             ${{ runner.temp }}/official-scb/prepared/selection.json
             ${{ runner.temp }}/official-scb/prepared/readiness
-            ${{ runner.temp }}/official-scb/prepared/shard-matrix.json
-            ${{ runner.temp }}/official-scb/shards
-            ${{ runner.temp }}/official-scb/paired
-            ${{ runner.temp }}/official-scb/paired-summary.json
+            ${{ runner.temp }}/official-scb/pilot-protocol.json
+            ${{ runner.temp }}/official-scb/carry-pilot
+            ${{ runner.temp }}/official-scb/pilot-summary.json
           if-no-files-found: warn
           retention-days: 14
