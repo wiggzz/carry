@@ -183,3 +183,29 @@ fn reviewer_hint_placement_respects_identity_and_not_mutable_feedback() {
     disabled.classifier_cache_policy = ClassifierCachePolicy::Disabled;
     assert!(reviewer_marker_ends(&review_body(&disabled, &session)).is_empty());
 }
+
+#[test]
+fn reviewer_attested_gateway_retains_placement_without_billing_authority() {
+    let (mut config, mut session) = reviewer_hint_fixture();
+    let reviewer = &mut config.model_resolution.as_mut().unwrap().reviewer;
+    reviewer.route = Route::new("http://127.0.0.1:12345/review", false);
+    let first = review_body(&config, &session);
+    let old = reviewer_marker_ends(&first)[0];
+    observe_reviewer_hint(&config, &mut session, &first, true);
+    observe_source(&mut session, "append on an attested gateway");
+    let append = review_body(&config, &session);
+    let ends = reviewer_marker_ends(&append);
+    assert_eq!(ends.len(), 2);
+    assert_eq!(ends[0], old);
+    assert_eq!(
+        crate::proxy_cache::reusable(
+            &session.upstream_cache,
+            &append,
+            Some(&config.model_resolution.as_ref().unwrap().reviewer),
+            &config.reviewer_cache_auth,
+            now(),
+        ),
+        0.0,
+        "transport attestation is not billing authority"
+    );
+}

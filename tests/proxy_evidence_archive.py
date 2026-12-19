@@ -347,10 +347,11 @@ class EvidenceArchive(support.FixtureCase):
             self.assertFalse(evidence.get('numeric_lost', False))
             snapshot = support.cost_estimate(proxy)
             snapshots.append(snapshot)
-            # Independent price oracle: one free initialization, then implicit
-            # previous-input reads and only the 100 newly appended tokens written.
+            # Independent gateway price oracle: the forecast withholds the
+            # undocumented write surcharge, but still retains the modeled
+            # previous-input reads and 100 newly appended cold tokens.
             incoming = 21000 + i*100
-            charge = (incoming*2.5 if i == 0 else (incoming-100)*0.1+100*2.5)/1e6
+            charge = (incoming*2.0 if i == 0 else (incoming-100)*0.1+100*2.0)/1e6
             charges.append(dict(input=incoming, cached=0 if i == 0 else incoming-100,
                                 cost=charge, paid=paid))
             expected += charge

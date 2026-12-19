@@ -389,7 +389,9 @@ fn output_forecast_changes_payback_with_a_receipted_warm_keep_path() {
         assert_eq!(candidate["feasible"], true);
         let keep_usd =
             (keep_tokens as f64 * rates.cached + output as f64 * rates.output * 1.05) / 1e6;
-        let compact_usd = (projected as f64 * rates.input + output as f64 * rates.output) / 1e6;
+        // The cold, above-minimum projection on this official route
+        // pays the implicit write tariff; the observed output still controls payback.
+        let compact_usd = (projected as f64 * rates.write + output as f64 * rates.output) / 1e6;
         assert!(
             (joint["primary_keep"].as_f64().unwrap() - keep_usd).abs() < 1e-10,
             "{report}"
@@ -596,6 +598,7 @@ fn primary_output_cap_reverses_warm_keep_vs_cold_tier_rewrite_with_zero_missing_
     let drop_tokens = estimate(&primary_wire_body(&config, &compact));
     let primary = &mut session.model_resolution.as_mut().unwrap().primary;
     primary.cache = carry::models::model_spec("gpt-6-sol").unwrap().cache;
+    primary.route = Route::new("https://api.openai.com/v1/responses", false);
     primary.cheap_input_boundary = Some(((keep_tokens + drop_tokens) / 2.0) as u32);
     primary.long_input_multiplier = Some(1.0);
     primary.long_output_multiplier = Some(2.0);
