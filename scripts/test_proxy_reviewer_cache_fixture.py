@@ -85,6 +85,28 @@ class SimulatorTests(unittest.TestCase):
             with self.subTest(corruption=corruption), self.assertRaises(AssertionError):
                 grade(bodies, receipts)
 
+    def test_retained_endpoint_grader_requires_exact_receipted_prefixes(self):
+        # Synthetic wires qualify the grader; integrated CI still executes Rust.
+        bodies, receipts, previous = [], [], []
+        for turn in range(4):
+            body = body_for(turn + 1, turn, [])
+            for end in previous[-2:]:
+                body['input'][end - 1]['content'][0]['prompt_cache_breakpoint'] = {'mode': 'explicit'}
+            previous.append(len(body['input']) - 1)
+            bodies.append(body)
+            receipts.append({'reported_write_tokens': 10000})
+        fixture.grade_boundaries(bodies, receipts, True)
+        for corruption in ('missing', 'unwritten', 'changed-source'):
+            changed = copy.deepcopy(bodies)
+            if corruption == 'missing':
+                changed[-1]['input'][previous[-2] - 1]['content'][0].pop('prompt_cache_breakpoint')
+            elif corruption == 'unwritten':
+                changed[-1]['input'][0]['content'][0]['prompt_cache_breakpoint'] = {'mode': 'explicit'}
+            else:
+                changed[-1]['input'][2]['content'][0]['text'] += ' divergent'
+            with self.subTest(corruption=corruption), self.assertRaises(AssertionError):
+                fixture.grade_boundaries(changed, receipts, True)
+
     def test_disposable_output_does_not_replay(self):
         bodies, _ = self.sequence()
         outputs = [[{'id': f'reviewer_{n}'}] for n in range(8)]

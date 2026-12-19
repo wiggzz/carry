@@ -238,6 +238,9 @@ class Provider:
                             del value['usage']
                         elif len(owner.reviews) == 2:
                             value['usage']['input_tokens_details']['cache_write_tokens'] = 10000
+                    if self.path == '/classifier':
+                        owner.receipts[-1]['reported_write_tokens'] = value.get('usage', {}).get(
+                            'input_tokens_details', {}).get('cache_write_tokens', 0)
                     raw = json.dumps(value).encode()
                     self.send_response(200)
                     self.send_header('content-type', 'application/json')
@@ -275,23 +278,40 @@ def grade_projection(reviews, outputs):
         assert len(members) == len(set(members)), 'native source members must occur once per projection'
 
 
+def grade_boundaries(reviews, receipts, enabled):
+    for index, body in enumerate(reviews):
+        points = boundaries(body)
+        if not enabled:
+            assert not points and 'prompt_cache_options' not in body, 'disabled means no explicit markers'
+            continue
+        current = len(body['input']) - 1
+        previous = []
+        for older, receipt in zip(reviews[:index], receipts[:index], strict=True):
+            if receipt.get('reported_write_tokens', 0) <= 0:
+                continue
+            end = boundaries(older)[-1]
+            if end < current and canonical(older['input'][:end]) == canonical(body['input'][:end]):
+                if end in previous:
+                    previous.remove(end)
+                previous.append(end)
+        expected = sorted([*previous[-2:], current])
+        assert points == expected, f'exact compatible write endpoints plus current: {points} != {expected}'
+        assert all(body['input'][end - 1]['role'] == 'user' for end in points), 'never mark mutable ledger'
+        assert body['prompt_cache_options'] == {'mode': 'explicit'}
+
+
 def grade(reviews, receipts, enabled=True, missing_usage=False, outputs=None):
     assert len(reviews) >= 8, 'at least eight actual reviews required'
     assert len(reviews) == len(receipts), 'every actual review has one simulator receipt'
     for body in reviews:
         assert json.loads(text(body['input'][-1])).get('current_groups'), 'missing current ledger groups'
-        points = boundaries(body)
-        if enabled:
-            assert points == [len(body['input']) - 1], 'one stable observation boundary, not ledger'
-            assert body['prompt_cache_options'] == {'mode': 'explicit'}
-        else:
-            assert not points and 'prompt_cache_options' not in body, 'disabled means no explicit markers'
+    grade_boundaries(reviews, receipts, enabled)
     if outputs is not None:
         grade_projection(reviews, outputs)
     assert canonical(reviews[-1]['input'][:-1]) == canonical(reviews[-2]['input'][:-1]), 'ledger-only review required'
     assert text(reviews[-1]['input'][-1]) != text(reviews[-2]['input'][-1]), 'ledger really must change'
-    # No rotating historical markers or answer replay is required. Only an
-    # actually matching stable prefix may produce the final synthetic hit.
+    # A matching stable prefix, not replayed reviewer answers, earns the
+    # synthetic provider hit; retained write endpoints are checked above.
     if not missing_usage:
         assert receipts[-1]['synthetic_cached_tokens'] > 0, 'unchanged stable observations must be reusable'
 
@@ -313,8 +333,7 @@ def grade_coupled(provider, sent, state, enabled):
     assert state['compactions'] >= 1 and state['history_rebases'] == 1
     assert len(state['history']) == 2
     grade_projection(provider.reviews, provider.review_outputs)
-    for body in provider.reviews:
-        assert boundaries(body) == ([len(body['input']) - 1] if enabled else [])
+    grade_boundaries(provider.reviews, provider.receipts, enabled)
     reset_index = provider.reviews.index(after_reset[0])
     assert provider.receipts[reset_index]['synthetic_cached_tokens'] == 0, 'divergent reset must start cold'
 

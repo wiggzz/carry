@@ -154,9 +154,24 @@ fn reviewer_hint_placement_respects_identity_and_not_mutable_feedback() {
     );
     let mut changed_model = config.clone();
     changed_model.classifier_model = "gpt-6-sol".into();
+    assert!(
+        reviewer_marker_ends(&review_body(&changed_model, &session)).is_empty(),
+        "a model-resolution mismatch disables explicit markers"
+    );
+    changed_model.model_resolution.as_mut().unwrap().reviewer = resolve_model(
+        "gpt-6-sol",
+        Route::new("https://api.openai.com/v1/responses", false),
+        None,
+        None,
+        2048,
+        0,
+    )
+    .unwrap()
+    .with_scenario_cache_policy();
     assert_eq!(
         reviewer_marker_ends(&review_body(&changed_model, &session)).len(),
-        1
+        1,
+        "the supported new model cannot inherit the old model's marker"
     );
     let mut divergent = session.clone();
     divergent.history[0].value["content"] = json!("different stable source");
