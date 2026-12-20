@@ -9,8 +9,9 @@ use std::{
 use anyhow::{Context, Result};
 use axum::{
     Json, Router,
-    extract::State,
-    http::StatusCode,
+    extract::{Request, State},
+    http::{StatusCode, header::HOST, uri::Authority},
+    middleware::{self, Next},
     response::{Html, IntoResponse, Sse, sse::Event},
     routing::{get, post},
 };
@@ -53,6 +54,7 @@ pub async fn serve(
     backend: Backend,
     open_browser: bool,
 ) -> Result<()> {
+    anyhow::ensure!(address.ip().is_loopback(), "web UI must bind to loopback");
     let (input, receiver) = mpsc::unbounded_channel();
     let (events, _) = broadcast::channel(256);
     let shutdown = Arc::new(Notify::new());
@@ -137,15 +139,17 @@ pub async fn serve(
             .send(json!({"event":"session_ended", "data":{"success":completed}}));
         shutdown_runner.notify_one();
     });
+    let listener = tokio::net::TcpListener::bind(address).await?;
+    let bound = listener.local_addr()?;
     let app = Router::new()
         .route("/", get(index))
         .route("/healthz", get(health))
         .route("/api/v1/session", get(session))
         .route("/api/v1/messages", post(message))
         .route("/api/v1/events", get(sse_events))
-        .with_state(state);
-    let listener = tokio::net::TcpListener::bind(address).await?;
-    let url = format!("http://{}", listener.local_addr()?);
+        .with_state(state)
+        .layer(middleware::from_fn_with_state(bound, require_local_authority));
+    let url = format!("http://{bound}");
     eprintln!("carry web UI: {url}");
     if open_browser {
         crate::auth::open_browser(&url);
@@ -154,6 +158,42 @@ pub async fn serve(
         .with_graceful_shutdown(async move { shutdown.notified().await })
         .await?;
     Ok(())
+}
+
+fn is_local_authority(authority: &Authority, bound: SocketAddr) -> bool {
+    let host = authority.host();
+    let address = host.trim_start_matches('[').trim_end_matches(']');
+    (host.eq_ignore_ascii_case("localhost") || address == bound.ip().to_string())
+        && !authority.as_str().contains('@')
+        && authority
+            .port_u16()
+            .or_else(|| (authority.as_str() == host).then_some(80))
+            == Some(bound.port())
+}
+
+async fn require_local_authority(
+    State(bound): State<SocketAddr>,
+    request: Request,
+    next: Next,
+) -> impl IntoResponse {
+    let mut host_headers = request.headers().get_all(HOST).iter();
+    let host = host_headers.next();
+    let authority = request.uri().authority();
+    let header_allowed = host.is_none_or(|value| {
+        value
+            .to_str()
+            .ok()
+            .and_then(|text| text.parse::<Authority>().ok())
+            .is_some_and(|value| is_local_authority(&value, bound))
+    });
+    if (host.is_none() && authority.is_none())
+        || host_headers.next().is_some()
+        || !header_allowed
+        || authority.is_some_and(|value| !is_local_authority(value, bound))
+    {
+        return StatusCode::MISDIRECTED_REQUEST.into_response();
+    }
+    next.run(request).await
 }
 
 async fn index() -> Html<&'static str> {
@@ -315,6 +355,19 @@ mod savings_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn web_authority_matches_the_loopback_listener() {
+        let bound = "127.0.0.1:8123".parse().unwrap();
+        for permitted in ["127.0.0.1:8123", "localhost:8123", "LOCALHOST:8123"] {
+            assert!(is_local_authority(&permitted.parse().unwrap(), bound));
+        }
+        for not_permitted in ["example.invalid:8123", "127.0.0.1:80", "localhost"] {
+            assert!(!is_local_authority(&not_permitted.parse().unwrap(), bound));
+        }
+        let standard_port = "127.0.0.1:80".parse().unwrap();
+        assert!(is_local_authority(&"localhost".parse().unwrap(), standard_port));
+    }
     #[test]
     fn live_handoff_skips_replayed_events_but_keeps_ephemeral_progress() {
         assert!(!should_emit_live_event(&json!({"seq": 7}), 7));
