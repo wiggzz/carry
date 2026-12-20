@@ -20,6 +20,11 @@ on:
         default: carry-fh-manual
         type: string
 
+env:
+  FRONTIER_REQUESTED_REF: ${{ inputs.carry_ref }}
+  FRONTIER_CHECKPOINT_NAME: ${{ inputs.checkpoint_name }}
+  FRONTIER_MODE: ${{ inputs.mode }}
+
 permissions:
   contents: read
 
@@ -75,7 +80,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          case '${{ inputs.mode }}' in
+          case "$FRONTIER_MODE" in
             smoke-2)
               manifest=benchmarks/frontierharness/smoke-2.txt
               batch_size=1
@@ -105,11 +110,11 @@ jobs:
           printf 'manifest_sha256=%s\n' "$manifest_sha256" >> "$GITHUB_OUTPUT"
           {
             echo "## FrontierHarness source"
-            echo "- requested ref: \`${{ inputs.carry_ref }}\`"
+            echo "- requested ref: \`$FRONTIER_REQUESTED_REF\`"
             echo "- immutable Carry commit: \`${{ steps.source.outputs.commit }}\`"
             echo "- evaluator commit: \`e837a70bd6beb4e72eeeda62dd06e3bd34f6cb63\`"
-            echo "- mode: \`${{ inputs.mode }}\`"
-            echo "- checkpoint: \`${{ inputs.checkpoint_name }}\`"
+            echo "- mode: \`$FRONTIER_MODE\`"
+            echo "- checkpoint: \`$FRONTIER_CHECKPOINT_NAME\`"
             echo "- task count: \`$task_count\`"
             echo "- frozen task-manifest SHA-256: \`$manifest_sha256\`"
           } >> "$GITHUB_STEP_SUMMARY"
@@ -149,7 +154,7 @@ jobs:
             --source "$GITHUB_WORKSPACE" \
             --commit '${{ needs.resolve-source.outputs.commit }}' \
             --repo '${{ github.server_url }}/${{ github.repository }}.git' \
-            --checkpoint '${{ inputs.checkpoint_name }}' \
+            --checkpoint "$FRONTIER_CHECKPOINT_NAME" \
             --run-id "gh-${{ github.run_id }}-${{ github.run_attempt }}" \
             --out "$GITHUB_WORKSPACE/frontierharness-output"
 
@@ -211,11 +216,11 @@ jobs:
           set -euo pipefail
           mkdir -p frontierharness-output
           bash scripts/run-frontierharness-ci.sh \
-            --mode '${{ inputs.mode }}' \
+            --mode "$FRONTIER_MODE" \
             --source "$GITHUB_WORKSPACE" \
             --commit '${{ needs.resolve-source.outputs.commit }}' \
             --repo '${{ github.server_url }}/${{ github.repository }}.git' \
-            --checkpoint '${{ inputs.checkpoint_name }}' \
+            --checkpoint "$FRONTIER_CHECKPOINT_NAME" \
             --run-id "gh-${{ github.run_id }}-${{ github.run_attempt }}-shard-${{ matrix.index }}" \
             --tasks "$GITHUB_WORKSPACE/shard-tasks.txt" \
             --out "$GITHUB_WORKSPACE/frontierharness-output"
@@ -253,7 +258,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          case '${{ inputs.mode }}' in
+          case "$FRONTIER_MODE" in
             smoke-2) manifest=benchmarks/frontierharness/smoke-2.txt ;;
             full-30) manifest=benchmarks/frontierharness/tasks-30.txt ;;
             *) exit 2 ;;
@@ -275,7 +280,7 @@ jobs:
           PY
           node evaluator/skills/frontierharness-eval/scripts/normalize-results.mjs \
             --run merged-run --benchmark benchmark.json \
-            --label "Carry ${{ needs.resolve-source.outputs.commit }} (${{ inputs.mode }})"
+            --label "Carry ${{ needs.resolve-source.outputs.commit }} ($FRONTIER_MODE)"
           cp merge.json merged-run/merge.json
           jq '{completed, expected, full_coverage, successful, infra_invalid, total_cost_usd, effective_cost_per_pass}' \
             merged-run/candidate.json >> "$GITHUB_STEP_SUMMARY"
