@@ -148,7 +148,10 @@ pub async fn serve(
         .route("/api/v1/messages", post(message))
         .route("/api/v1/events", get(sse_events))
         .with_state(state)
-        .layer(middleware::from_fn_with_state(bound, require_local_authority));
+        .layer(middleware::from_fn_with_state(
+            bound,
+            require_local_authority,
+        ));
     let url = format!("http://{bound}");
     eprintln!("carry web UI: {url}");
     if open_browser {
@@ -367,7 +370,10 @@ mod tests {
             assert!(!is_local_authority(&not_permitted.parse().unwrap(), bound));
         }
         let standard_port = "127.0.0.1:80".parse().unwrap();
-        assert!(is_local_authority(&"localhost".parse().unwrap(), standard_port));
+        assert!(is_local_authority(
+            &"localhost".parse().unwrap(),
+            standard_port
+        ));
     }
     #[test]
     fn live_handoff_skips_replayed_events_but_keeps_ephemeral_progress() {
