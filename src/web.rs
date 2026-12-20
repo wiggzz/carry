@@ -1,7 +1,7 @@
 use std::{
     convert::Infallible,
     io::{BufRead, IsTerminal},
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     path::Path,
     sync::Arc,
 };
@@ -163,7 +163,8 @@ pub async fn serve(
 fn is_local_authority(authority: &Authority, bound: SocketAddr) -> bool {
     let host = authority.host();
     let address = host.trim_start_matches('[').trim_end_matches(']');
-    (host.eq_ignore_ascii_case("localhost") || address == bound.ip().to_string())
+    (host.eq_ignore_ascii_case("localhost")
+        || address.parse::<IpAddr>().is_ok_and(|ip| ip == bound.ip()))
         && !authority.as_str().contains('@')
         && authority
             .port_u16()
