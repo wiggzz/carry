@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.22.1](https://github.com/wiggzz/carry/compare/v0.22.0...v0.22.1) (2026-12-22)
+
+
+### Bug Fixes
+
+* **ci:** keep FrontierHarness dispatch inputs separate from shell source ([#255](https://github.com/wiggzz/carry/issues/255)) ([47282ac](https://github.com/wiggzz/carry/commit/47282ac5e01aadf5f5816d1dae5e3d187cd0bab4))
+* **deps:** update bundled SQLite ([#256](https://github.com/wiggzz/carry/issues/256)) ([00b538e](https://github.com/wiggzz/carry/commit/00b538e38cf96266bc790833c9c991ca1f4310d2))
+* **deps:** update runtime networking and JSON dependencies ([#257](https://github.com/wiggzz/carry/issues/257)) ([e87bfaf](https://github.com/wiggzz/carry/commit/e87bfaf7ecb7e01f6eea6ddd2bd00b7b04da449d))
+* **web:** require a local listener authority ([#258](https://github.com/wiggzz/carry/issues/258)) ([ea14371](https://github.com/wiggzz/carry/commit/ea1437190a1ebd9df043aa33c694adcc313846cd))
+
 ## [0.22.0](https://github.com/wiggzz/carry/compare/v0.21.3...v0.22.0) (2026-12-20)
 
 
