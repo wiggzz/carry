@@ -48,6 +48,9 @@ jobs:
 
       - name: Resume only existing evidence transfer
         env:
+          RECOVERY_TASK_ID: ${{ inputs.task_id }}
+          RECOVERY_RUNTIME_ID: ${{ inputs.runtime_id }}
+          RECOVERY_CHECKPOINT_NAME: ${{ inputs.checkpoint_name }}
           RUNTA_TOKEN: ${{ secrets.RUNTA_TOKEN }}
         shell: bash
         run: |
@@ -62,9 +65,9 @@ jobs:
           bash scripts/recover-frontierharness-evidence.sh \
             --source "$GITHUB_WORKSPACE" \
             --evaluator "$GITHUB_WORKSPACE/evaluator" \
-            --task '${{ inputs.task_id }}' \
-            --runtime '${{ inputs.runtime_id }}' \
-            --checkpoint '${{ inputs.checkpoint_name }}' \
+            --task "$RECOVERY_TASK_ID" \
+            --runtime "$RECOVERY_RUNTIME_ID" \
+            --checkpoint "$RECOVERY_CHECKPOINT_NAME" \
             --run-id "evidence-recovery-${{ github.run_id }}-${{ github.run_attempt }}" \
             --out "$GITHUB_WORKSPACE/frontierharness-recovery"
 
