@@ -8,24 +8,6 @@ fn forecast_output_tokens(request_limit: Option<u64>, observed_peak: Option<u64>
     }
 }
 
-#[cfg(test)]
-mod output_forecast_tests {
-    use super::forecast_output_tokens;
-
-    #[test]
-    fn prices_observed_output_within_the_request_limit() {
-        assert_eq!(forecast_output_tokens(Some(128_000), Some(4_472)), 4_472);
-        assert_eq!(forecast_output_tokens(Some(1_000), Some(4_472)), 1_000);
-        assert_eq!(forecast_output_tokens(None, Some(4_472)), 4_472);
-    }
-
-    #[test]
-    fn preserves_the_cold_start_fallback() {
-        assert_eq!(forecast_output_tokens(Some(128_000), None), 128_000);
-        assert_eq!(forecast_output_tokens(None, None), 0);
-    }
-}
-
 #[derive(Clone, Debug)]
 pub(super) struct Projection {
     pub omitted: HashSet<u64>,
@@ -448,4 +430,22 @@ pub(super) fn acquisition_plausible(config: &ProxyCli, session: &Session, body: 
                 config.model_resolution.as_ref().map(|p| &p.reviewer),
             )
             .is_some_and(|input| reviewer_rates(config, input.tokens as f64).is_some())
+}
+
+#[cfg(test)]
+mod output_forecast_tests {
+    use super::forecast_output_tokens;
+
+    #[test]
+    fn prices_observed_output_within_the_request_limit() {
+        assert_eq!(forecast_output_tokens(Some(128_000), Some(4_472)), 4_472);
+        assert_eq!(forecast_output_tokens(Some(1_000), Some(4_472)), 1_000);
+        assert_eq!(forecast_output_tokens(None, Some(4_472)), 4_472);
+    }
+
+    #[test]
+    fn preserves_the_cold_start_fallback() {
+        assert_eq!(forecast_output_tokens(Some(128_000), None), 128_000);
+        assert_eq!(forecast_output_tokens(None, None), 0);
+    }
 }
